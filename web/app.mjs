@@ -22,7 +22,12 @@ const ui = {
   gpu: $('gpu'), gpurow: $('gpurow'), bar: $('bar').firstElementChild, stage: $('stage'), timing: $('timing'), tok: $('tok'), tps: $('tps'),
   log: $('log'), drop: $('drop'), file: $('file'), inbody: $('drop').parentElement, ininfo: $('ininfo'), outinfo: $('outinfo'), svgpane: $('svgpane'),
   stop: $('stop'), download: $('download'), raw: $('rawtext'),
+  barEl: $('bar'), rawdetails: $('rawdetails'), rawinfo: $('rawinfo'),
 };
+// ?replay=<url>[&tokps=21] streams a recorded model output through the exact UI path with no model loaded
+// (dev seam: lets the streaming preview / raw panel be exercised in a tab that holds no GPU memory).
+const PARAMS = new URLSearchParams(location.search);
+const REPLAY = PARAMS.get('replay'), REPLAY_TOKPS = Number(PARAMS.get('tokps')) || 21, REPLAY_PREFILL = Number(PARAMS.get('prefill')) || 0;
 
 // ----------------------------------------------------------------------------- logging
 function log(msg, cls = '') {
@@ -43,6 +48,37 @@ console.error = (...a) => {
 
 function setStage(name) { ui.stage.textContent = name; }
 function setProgress(f) { ui.bar.style.width = `${Math.round(f * 100)}%`; }
+// Phases that compute inside one opaque ORT/WebGPU call have no progress callback: show motion, not a frozen bar.
+function setBusy(on) { ui.barEl.classList.toggle('busy', on); }
+// Status line inside the output pane while there is nothing drawable yet (never a blank pane).
+let capEl = null;
+function caption(msg) {
+  if (capEl && !capEl.isConnected) capEl = null; // renderSvg() replaced the pane's children
+  if (!msg) { capEl?.remove(); capEl = null; return; }
+  if (!capEl) { capEl = document.createElement('div'); capEl.className = 'cap'; ui.svgpane.appendChild(capEl); }
+  capEl.textContent = msg;
+}
+
+// ----------------------------------------------------------------------------- decoder download progress
+// ORT fetches the 144 external files itself; those main-thread fetches are visible to the Resource Timing
+// API, so the first load shows bytes on the wire instead of a bar frozen at 30% for a minute.
+const DEC_BYTES = 5871881973; // unlsvg-decoder-fp16.onnx + its 144 external files (5.87 GB, see README)
+const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
+function trackDecoderDownload() {
+  performance.setResourceTimingBufferSize?.(600);
+  const seen = new Set();
+  let bytes = 0;
+  const timer = setInterval(() => {
+    for (const e of performance.getEntriesByType('resource')) {
+      if (seen.has(e.name) || !e.name.includes('/models/decoder/')) continue;
+      seen.add(e.name);
+      bytes += e.encodedBodySize || 0;
+    }
+    if (bytes >= DEC_BYTES * 0.98) { setBusy(true); setStage(`decoder downloaded (${gib(bytes)}) · building the WebGPU session (~10 s)`); }
+    else { setProgress(0.3 + 0.6 * (bytes / DEC_BYTES)); setStage(`loading decoder · ${gib(bytes)} / ${gib(DEC_BYTES)}`); }
+  }, 250);
+  return () => clearInterval(timer);
+}
 
 // ----------------------------------------------------------------------------- WebGPU counters (proof of GPU residency)
 const G = { dispatch: 0, submit: 0, mapAsync: 0, mapMs: 0, buffers: 0 };
@@ -93,11 +129,15 @@ function repairPartial(text) {
   const i = text.indexOf('<svg');
   if (i < 0) return null;
   let t = text.slice(i).replace(/<[^>]*$/, ''); // drop a trailing incomplete tag
-  if (!/<\/svg>\s*$/.test(t)) {
-    const opens = (t.match(/<g[\s>]/g) || []).length - (t.match(/<\/g>/g) || []).length;
-    for (let k = 0; k < Math.max(0, opens); k++) t += '</g>';
-    t += '</svg>';
+  if (/<\/svg>\s*$/.test(t)) return t;
+  // Close whatever is still open — any element, not only <g>: the model writes <defs><linearGradient>… first,
+  // and a single unclosed non-<g> element used to make every prefix inside <defs> unparseable (blank preview).
+  const stack = [];
+  for (const m of t.matchAll(/<(\/?)([a-zA-Z][\w:-]*)\b[^>]*?(\/?)>/g)) {
+    if (m[1]) { const k = stack.lastIndexOf(m[2]); if (k >= 0) stack.length = k; } // closing tag: pop to its match
+    else if (!m[3]) stack.push(m[2]);                                               // opening tag unless self-closing
   }
+  for (let k = stack.length - 1; k >= 0; k--) t += `</${stack[k]}>`;
   return t;
 }
 function renderSvg(svgText) {
@@ -135,10 +175,13 @@ async function createDecoderSession() {
   const preferredOutputLocation = {};
   preferredOutputLocation.logits = 'gpu-buffer';
   for (const n of kvNames) preferredOutputLocation[newName(n)] = 'gpu-buffer';
-  return ort.InferenceSession.create(DEC_MODEL, {
-    executionProviders: ['webgpu'], graphOptimizationLevel: 'all', externalData, preferredOutputLocation,
-    logSeverityLevel: 2, logVerbosityLevel: 0,
-  });
+  const stopTracking = trackDecoderDownload();
+  try {
+    return await ort.InferenceSession.create(DEC_MODEL, {
+      executionProviders: ['webgpu'], graphOptimizationLevel: 'all', externalData, preferredOutputLocation,
+      logSeverityLevel: 2, logVerbosityLevel: 0,
+    });
+  } finally { stopTracking(); }
 }
 
 function emptyPast() {
@@ -168,31 +211,38 @@ async function init() {
   setStage('loading vocabulary');
   detok = createDetokenizer(await loadVocab('./vocab.json'));
   log(`vocab loaded (${((performance.now() - t0) / 1000).toFixed(1)} s)`);
+  if (REPLAY) { setProgress(1); setStage('replay mode — drop an image'); return; }
 
-  setStage('loading encoder');
-  setProgress(0.1);
+  setStage('loading encoder (1.6 GB, ~2 s)');
+  setProgress(0.1); setBusy(true);
   let t = performance.now();
   encoder = await createEncoderSession();
+  setBusy(false);
   log(`encoder session ready in ${((performance.now() - t) / 1000).toFixed(1)} s`, 'ok');
 
-  setStage('loading decoder (5.9 GB, ~20 s)');
+  setStage('loading decoder (5.87 GB)');
   setProgress(0.3);
   t = performance.now();
   decoder = await createDecoderSession();
   const loadS = (performance.now() - t) / 1000;
+  setBusy(false);
   log(`decoder session ready in ${loadS.toFixed(1)} s`, 'ok');
   setProgress(1);
   setStage('ready — drop an image');
 }
 
 async function run(file) {
-  if (!decoder || running) return;
+  if ((!decoder && !REPLAY) || running) return;
   running = true; stopRequested = false; finalSvg = null;
   ui.stop.disabled = false; ui.download.disabled = true; ui.raw.textContent = '';
-  ui.svgpane.replaceChildren();
+  ui.rawdetails.open = true; ui.rawinfo.textContent = ''; ui.outinfo.textContent = '';
+  ui.svgpane.replaceChildren(); caption('waiting for the first token…');
+  // Narrow windows (<900px) stack the panes: bring the live output into view as soon as a run starts.
+  requestAnimationFrame(() => ui.svgpane.closest('section')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
   G.dispatch = G.submit = G.mapAsync = 0; G.mapMs = 0;
   const marks = {};
   const lap = (k) => { marks[k] = performance.now(); return marks[k]; };
+  let tick = null, phaseTick = null;
   try {
     lap('start');
     setStage('preprocessing');
@@ -208,59 +258,100 @@ async function run(file) {
 
     setStage('encoder (SAM-ViT-B → CLIP-L)');
     lap('enc');
-    const pixels = new ort.Tensor('float32', data, [1, 3, 1024, 1024]);
-    const encOut = await encoder.run({ pixels });
-    const ve = encOut.vision_embeds; // fp16 [1,273,1280]
-    lap('prefill');
-    log(`encoder → vision_embeds ${ve.dims.join('×')} ${ve.type} in ${((marks.prefill - marks.enc) / 1000).toFixed(2)} s`);
-
-    setStage('prefill (276 tokens)');
-    const feeds = { input_ids: idsTensor(promptIds()), vision_embeds: ve, ...emptyPast() };
-    let out = await decoder.run(feeds);
-    let id = out.argmax.data[0];
-    lap('dec');
-    log(`prefill in ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s · first token ${id}`, 'ok');
+    // Encoder + prefill are two opaque GPU calls (~0.6 s + ~15 s) with no progress callback: count the seconds
+    // out loud so the panel never sits at "0 tokens" looking dead until the first token lands.
+    let phase = 'encoder';
+    const phaseStart = marks.enc;
+    setBusy(true);
+    phaseTick = setInterval(() => {
+      const s = ((performance.now() - phaseStart) / 1000).toFixed(1);
+      ui.tok.textContent = phase === 'prefill' ? `prefill · ${s} s · first token at ≈15 s` : `encoder · ${s} s`;
+    }, 100);
+    let ve = null, out = null, id = EOS, replayText = '';
+    if (REPLAY) {
+      // &prefill=<seconds> fakes the opaque prefill wait so its readout can be checked without the model
+      if (REPLAY_PREFILL) { phase = 'prefill'; await new Promise((r) => setTimeout(r, REPLAY_PREFILL * 1000)); }
+      replayText = await (await fetch(REPLAY)).text();
+      lap('prefill'); lap('dec');
+    } else {
+      const pixels = new ort.Tensor('float32', data, [1, 3, 1024, 1024]);
+      const encOut = await encoder.run({ pixels });
+      ve = encOut.vision_embeds; // fp16 [1,273,1280]
+      lap('prefill'); phase = 'prefill'; setStage('prefill (276 tokens)');
+      log(`encoder → vision_embeds ${ve.dims.join('×')} ${ve.type} in ${((marks.prefill - marks.enc) / 1000).toFixed(2)} s`);
+      const feeds = { input_ids: idsTensor(promptIds()), vision_embeds: ve, ...emptyPast() };
+      out = await decoder.run(feeds);
+      id = out.argmax.data[0];
+      lap('dec');
+      log(`prefill in ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s · first token ${id}`, 'ok');
+    }
+    clearInterval(phaseTick); phaseTick = null; setBusy(false);
 
     setStage('decoding');
-    const stream = detok.stream();
+    const stream = REPLAY ? null : detok.stream();
     let text = '', n = 0, lastRender = 0, renderFailures = 0;
-    const tick = setInterval(() => {
+    // Every 150 ms: raw panel + header counts + the live preview (whatever parses so far). Never a blank pane.
+    const renderLive = (force = false) => {
+      const now = performance.now();
+      if (!force && now - lastRender < 150) return;
+      lastRender = now;
+      ui.raw.textContent = text; ui.raw.scrollTop = ui.raw.scrollHeight;
+      ui.rawinfo.textContent = `${text.length} chars`;
+      const paths = (text.match(/<path\b/g) || []).length;
+      const p = repairPartial(text);
+      const drawn = p ? renderSvg(p) : false;
+      if (p && !drawn) renderFailures++;
+      // A prefix that is only <defs> parses fine but draws nothing: keep the caption until a shape is really on screen.
+      const visible = drawn && ui.svgpane.querySelectorAll('svg :is(path,rect,circle,ellipse,polygon,polyline,line,image,text,use):not(defs *)').length > 0;
+      caption(visible ? null : `${text.length} chars so far · waiting for the first shape (the model writes <defs> before paths)`);
+      ui.outinfo.textContent = visible ? `${text.length} chars · ${paths} path${paths === 1 ? '' : 's'} so far` : `${text.length} chars · no shapes yet`;
+    };
+    tick = setInterval(() => {
       const s = (performance.now() - marks.dec) / 1000;
       ui.tps.textContent = `${(n / s).toFixed(1)} tok/s`;
       ui.tok.textContent = `${n} tokens · ${s.toFixed(1)} s`;
     }, 250);
-    while (id !== EOS && n < MAX_TOKENS && !stopRequested) {
-      text += stream.push(Number(id));
-      n++;
-      const now = performance.now();
-      if (now - lastRender > 150) {
-        lastRender = now;
-        const p = repairPartial(text);
-        if (p && !renderSvg(p)) renderFailures++;
+    if (REPLAY) {
+      // Time-based (~2.3 chars per token at the reference rate), not tick-based: background tabs throttle timers
+      // to 1 Hz, and the position must not depend on how often the tick fires.
+      const charsPerSec = REPLAY_TOKPS * 2.3, decStart = performance.now();
+      while (text.length < replayText.length && !stopRequested) {
+        await new Promise((r) => setTimeout(r, 150));
+        text = replayText.slice(0, Math.min(replayText.length, Math.round(((performance.now() - decStart) / 1000) * charsPerSec)));
+        n = Math.round(text.length / 2.3);
+        renderLive(true);
       }
-      const f = { input_ids: idsTensor([Number(id)]), vision_embeds: ve };
-      for (const k of kvNames) f[pastName(k)] = out[newName(k)];
-      const prev = out;
-      out = await decoder.run(f);
-      id = out.argmax.data[0];
-      // ORT never auto-releases GPU-resident outputs: without this the GPU process grows ~50 MB/step and the
-      // generation stalls after ~800 tokens (measured: 35 GB footprint). The previous step's tensors are no
-      // longer referenced once this run has consumed them as inputs.
-      for (const t of Object.values(prev)) t.dispose?.();
+    } else {
+      while (id !== EOS && n < MAX_TOKENS && !stopRequested) {
+        text += stream.push(Number(id));
+        n++;
+        renderLive();
+        const f = { input_ids: idsTensor([Number(id)]), vision_embeds: ve };
+        for (const k of kvNames) f[pastName(k)] = out[newName(k)];
+        const prev = out;
+        out = await decoder.run(f);
+        id = out.argmax.data[0];
+        // ORT never auto-releases GPU-resident outputs: without this the GPU process grows ~50 MB/step and the
+        // generation stalls after ~800 tokens (measured: 35 GB footprint). The previous step's tensors are no
+        // longer referenced once this run has consumed them as inputs.
+        for (const t of Object.values(prev)) t.dispose?.();
+      }
     }
-    clearInterval(tick);
+    clearInterval(tick); tick = null;
     lap('end');
     const secs = (marks.end - marks.dec) / 1000;
-    ui.raw.textContent = text;
+    renderLive(true);
     finalSvg = extractSvg(text);
     if (finalSvg && renderSvg(finalSvg)) {
+      caption(null);
       ui.outinfo.textContent = svgInfo(finalSvg);
       ui.download.disabled = false;
     } else {
+      caption('incomplete SVG');
       ui.outinfo.textContent = 'incomplete SVG';
       log('model output does not contain a complete <svg>…</svg>', 'warn');
     }
-    const why = stopRequested ? 'stopped' : id === EOS ? 'eos' : 'max tokens';
+    const why = stopRequested ? 'stopped' : id === EOS ? (REPLAY ? 'replay' : 'eos') : 'max tokens';
     log(`decode ${n} tokens in ${secs.toFixed(1)} s = ${(n / secs).toFixed(1)} tok/s (${why}) · preview parse failures: ${renderFailures}`, stopRequested ? 'warn' : 'ok');
     ui.timing.textContent = `preprocess ${((marks.enc - marks.start) / 1000).toFixed(2)} s · encoder ${((marks.prefill - marks.enc) / 1000).toFixed(2)} s · prefill ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s · total ${((marks.end - marks.start) / 1000).toFixed(1)} s`;
     setStage(`done · ${why}`);
@@ -271,6 +362,7 @@ async function run(file) {
     log(e?.stack || String(e), 'err');
     setStage('error');
   } finally {
+    clearInterval(tick); clearInterval(phaseTick); setBusy(false);
     running = false;
     ui.stop.disabled = true;
   }
