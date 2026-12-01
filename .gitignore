@@ -2,6 +2,8 @@
 weights/
 web/node_modules/
 web/models/
+web/ort/
+dist/
 *.onnx
 *.log
 __pycache__/

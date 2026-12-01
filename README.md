@@ -73,25 +73,35 @@ python3 -m venv .venv
 .venv/bin/python scripts/export_decoder.py --mode validate
 .venv/bin/python scripts/export_decoder.py --mode export
 
-# 6. Web dependencies (onnxruntime-web ^1.22.0, web/package.json)
-cd web && npm ci && cd ..
+# 6. Web dependencies (onnxruntime-web ^1.22.0, web/package.json) + the ORT-Web runtime copied into web/ort/
+cd web && npm ci && cd .. && scripts/build_site.sh
 
 # 7. Serve (127.0.0.1 only — correct MIME for .mjs/.wasm/.onnx)
 python3 web/serve.py 8766
 
 # 8. Open http://127.0.0.1:8766/ and drop an image (sessions load in ~20 s, a logo takes ~90 s)
-#    The bar tracks the decoder download in GiB, then shimmers while the WebGPU session is built. After an
-#    image lands, encoder + prefill are ~15 s of opaque GPU work before the first token — the counter counts
-#    those seconds out loud, then the SVG streams live (raw output panel is open while it generates).
+#    The bar tracks the decoder download (in GiB, or in finished files when the host hides byte counts), then
+#    shimmers while the WebGPU session is built. After an image lands, encoder + prefill are ~15 s of opaque GPU
+#    work before the first token — the counter counts those seconds out loud, then the SVG streams live (raw
+#    output panel open; while the pane is still empty its caption says why: inside <defs> with N gradients so far,
+#    nothing drawable yet, or a parse error — also logged once with the parser's message).
 ```
+
+## Hosting (public build)
+
+Shell and weights live on different hosts — the weights cannot ship with a static site (Cloudflare Pages caps a file at 25 MiB; the decoder is 5.87 GB in 145 files):
+
+- **App shell** → Cloudflare Pages, https://vectorize.wmatos.dev. `scripts/build_site.sh` builds `dist/` (app files + `vocab.json` + the ORT-Web runtime copied from `node_modules`, plus `_headers`) and writes `config.json` = `{"models": "<weights base URL>"}` — the loader reads that in `init()`, and `?models=<base>` overrides it (e.g. `?models=./models` against a local export). Deploy: `wrangler pages deploy dist --project-name vectorize --branch main`.
+- **Weights** → Hugging Face, [`wesleymatosdev/Unlimited-SVG-ONNX`](https://huggingface.co/wesleymatosdev/Unlimited-SVG-ONNX) (MIT, `encoder/` + `decoder/`, same layout as `web/models/`): `hf upload wesleymatosdev/Unlimited-SVG-ONNX web/models/encoder encoder --repo-type model`, likewise `decoder`. HF answers `resolve/` with CORS for any origin but without `Timing-Allow-Origin`, so the bar counts finished files ("loading decoder · N / 145 files") rather than bytes; the browser's HTTP cache keeps the files for later visits.
+- Nothing about the user's image changes: the browser fetches static weights and runs everything locally.
 
 ## Verify it
 
 - `scripts/reference.py` — ground truth on the real checkpoint: reproduces the official path (plain prompt `<image> SVG:`, global view only, gray-fill pad, pure greedy) on CPU fp32 and dumps every intermediate the port must reproduce (`reference/<name>/pixels.npy`, `vision_embeds.npy`, `prefill_logits.npy`, `gen_ids.json`, `output.txt/.svg`, `timing.json`). The browser port is validated against this CPU fp32 reference; `reference/logo-1024-fp32cpu/` is the one the gates and fixtures read.
 - `web/test/decoder.html` — decoder harness on the real 5.87 GB graph (default) or the synthetic contract model (`?model=../models/decoder-tiny&steps=4`); `?steps=600` for a long run. Checks prefill argmax + logits against `fixtures/decoder/prefill_logits.bin`, decodes N steps feeding the GPU-resident KV back, compares ids with the reference `gen_ids.json`, reports cold/warm prefill and per-50-step decode buckets.
 - `web/test/encoder.html` — encoder harness: pixels → `vision_embeds` on WebGPU vs the ORT-CPU fixture (cosine 0.999999996, per-row min 0.9999998), plus the JS preprocess vs the Python-prepared pixels (bit-exact with `resample: 'pil'`).
-- `node --test web/test/*.test.mjs` (glob, not the directory — Node 26 rejects the dir form): `detokenize.test.mjs` 96 checks vs HF `tokenizer.decode` including the real 1,357-token SVG stream; `preprocess.test.mjs` 15 checks vs Pillow/torch fixtures (`web/test/generate_fixtures.py`); `fp16.test.mjs` 11.
-- `http://127.0.0.1:8766/?replay=./test/fixtures/replay/logo.txt&tokps=21&prefill=15` — streams a recorded reference output through the real UI path with **no model loaded** (a tab that holds no GPU memory): exercises the prefill readout, the live SVG preview (partial tags auto-closed, caption until the first visible shape), the raw panel and the final render. `tokps` sets the replay rate, `prefill` fakes the prefill wait in seconds.
+- `node --test web/test/*.test.mjs` (glob, not the directory — Node 26 rejects the dir form): `detokenize.test.mjs` 96 checks vs HF `tokenizer.decode` including the real 1,357-token SVG stream; `preprocess.test.mjs` 15 checks vs Pillow/torch fixtures (`web/test/generate_fixtures.py`); `fp16.test.mjs` 11; `svgtools.test.mjs` 5 (partial-tag repair, open-element stack, entity escaping — the pure text side of the live preview).
+- `http://127.0.0.1:8766/?replay=./test/fixtures/replay/logo.txt&tokps=21&prefill=15` — streams a recorded reference output through the real UI path with **no model loaded** (a tab that holds no GPU memory): exercises the prefill readout, the live SVG preview (partial tags auto-closed, caption until the first visible shape), the raw panel and the final render. `tokps` sets the replay rate, `prefill` fakes the prefill wait in seconds. `replay/bigdefs.txt` is a synthetic 37.8 KB output with 250 gradients and bare `&`/`<` in text: the caption must read "still inside <defs> (N gradients so far)" throughout, then the final render must show 6 shapes and log one "escaped a bare & or <" line.
 - `scripts/export_encoder.py --mode validate` — re-runs the ONNX-vs-torch comparison logged in logs/export-encoder.log.
 - `scripts/export_decoder.py --mode validate` — phase A: exporter model vs the independent reference (hard gates: prefill logits max&#124;Δ&#124; ≤ 1e-2, all greedy ids), phase B: fp32 2-layer graph math, phase C: full fp16 wrapper vs fp32 ids.
 - `scripts/model_bisect.py --mode official|mine` — per-layer hidden-state bisect between the HF-loaded model and the exporter's `build_model()` (found the zeroed RoPE tables).
@@ -101,11 +111,12 @@ python3 web/serve.py 8766
 
 ```
 scripts/            export_encoder.py, export_decoder.py, reference.py, decode_from.py,
-                    compare_pixels.py, mps_bisect.py
+                    compare_pixels.py, mps_bisect.py, build_site.sh (dist/ for Cloudflare Pages)
 unlsvg/             vendored upstream model code, MIT (c) Baidu, notice kept in unlsvg/LICENSE
                     (modeling_unlimitedsvg.py, modeling_deepseekv2.py, deepencoder.py, configuration, conversation)
-web/                app.mjs (pipeline + UI), preprocess.mjs, detokenize.mjs, serve.py, index.html,
-                    vocab.json, package.json (onnxruntime-web ^1.22.0), models/ (gitignored),
+web/                app.mjs (pipeline + UI), svgtools.mjs (preview text helpers, unit-tested), preprocess.mjs,
+                    detokenize.mjs, serve.py, index.html, vocab.json, package.json (onnxruntime-web ^1.22.0),
+                    models/ + ort/ (gitignored: exported weights; ORT-Web runtime copied by build_site.sh),
                     test/ (harnesses + fixtures)
 notes/              spike-results.md, encoder-and-prompt-spec.md, webgpu-op-coverage.md, port-notes.md
 reference/          per-size reference intermediates from scripts/reference.py
@@ -113,7 +124,7 @@ logs/               export/validation/bisect logs (gitignored)
 weights/hf/         HF checkpoint download (gitignored; contains the upstream LICENSE + README)
 ```
 
-`.gitignore` excludes `.venv/`, `weights/`, `web/node_modules/`, `web/models/`, `*.onnx`, `*.log` — i.e. everything multi-GB is local-only.
+`.gitignore` excludes `.venv/`, `weights/`, `web/node_modules/`, `web/models/`, `web/ort/`, `dist/`, `*.onnx`, `*.log` — i.e. everything multi-GB is local-only.
 
 ## Design decisions
 

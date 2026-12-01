@@ -1,6 +1,7 @@
 // Unlimited-SVG in the browser: image → SAM+CLIP encoder → DeepseekV2-MoE decoder → SVG text.
 // Everything runs in this tab on WebGPU; no upload leaves the machine.
-import * as ort from './node_modules/onnxruntime-web/dist/ort.webgpu.min.mjs';
+import * as ort from './ort/ort.webgpu.min.mjs'; // scripts/build_site.sh copies the ORT-Web runtime here (gitignored)
+import { extractSvg, openElements, prefixOf, repairPartial, sanitizeXml } from './svgtools.mjs';
 import { loadImage, preparePixels } from './preprocess.mjs';
 import { loadVocab, createDetokenizer } from './detokenize.mjs';
 
@@ -9,13 +10,29 @@ import { loadVocab, createDetokenizer } from './detokenize.mjs';
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
 ort.env.logLevel = 'warning';
+ort.env.wasm.wasmPaths = './ort/'; // wasm glue (.mjs) + binary sit next to the bundle
 
 const LAYERS = 12, HEADS = 10, HEAD_DIM = 128;
 const EOS = 1n, IMAGE_TOKEN = 128815, IMAGE_SLOTS = 273, MAX_TOKENS = 8192;
 const TEXT_IDS = [125430, 28];            // " SVG:"  (reference/1024/prompt.json)
 const BOS = 0;
-const ENC_DIR = './models/encoder', DEC_DIR = './models/decoder';
-const ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`, DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`;
+// Model files live in ./models (local export). A deployed site ships config.json = {"models": "<https base>"} — the
+// Hugging Face repo for the public build — and ?models=<base> overrides both; resolved once in init().
+let ENC_DIR = './models/encoder', DEC_DIR = './models/decoder';
+let ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`, DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`, DEC_URL = '';
+function setModelBase(base) {
+  ENC_DIR = `${base}/encoder`; DEC_DIR = `${base}/decoder`;
+  ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`; DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`;
+  DEC_URL = new URL(`${DEC_DIR}/`, location.href).href; // absolute: Resource Timing names are absolute URLs
+  log(`models: ${base}`);
+}
+async function resolveModelBase() {
+  const clean = (s) => s.trim().replace(/\/+$/, '');
+  const q = PARAMS.get('models');
+  if (q) return clean(q);
+  try { const c = await (await fetch('./config.json', { cache: 'no-cache' })).json(); if (c.models) return clean(c.models); } catch { /* no config.json: local export in ./models */ }
+  return './models';
+}
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -62,17 +79,25 @@ function caption(msg) {
 // ----------------------------------------------------------------------------- decoder download progress
 // ORT fetches the 144 external files itself; those main-thread fetches are visible to the Resource Timing
 // API, so the first load shows bytes on the wire instead of a bar frozen at 30% for a minute.
-const DEC_BYTES = 5871881973; // unlsvg-decoder-fp16.onnx + its 144 external files (5.87 GB, see README)
+const DEC_BYTES = 5871881973, DEC_FILES = 145; // unlsvg-decoder-fp16.onnx + its 144 external files (5.87 GB, see README)
 const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
 function trackDecoderDownload() {
   performance.setResourceTimingBufferSize?.(600);
   const seen = new Set();
-  let bytes = 0;
+  let bytes = 0, files = 0, sizesHidden = false;
   const timer = setInterval(() => {
     for (const e of performance.getEntriesByType('resource')) {
-      if (seen.has(e.name) || !e.name.includes('/models/decoder/')) continue;
-      seen.add(e.name);
-      bytes += e.encodedBodySize || 0;
+      if (seen.has(e.name) || !e.name.startsWith(DEC_URL)) continue;
+      seen.add(e.name); files++;
+      const n = e.encodedBodySize || 0; bytes += n;
+      // A cross-origin host without Timing-Allow-Origin reports 0 bytes: fall back to counting finished files.
+      if (files >= 1 && n === 0 && e.responseEnd > 0) sizesHidden = true;
+    }
+    if (sizesHidden) {
+      setBusy(true);
+      setStage(files >= DEC_FILES ? `decoder downloaded (${files} files) · building the WebGPU session (~10 s)` : `loading decoder · ${files} / ${DEC_FILES} files`);
+      if (files >= DEC_FILES) setProgress(0.9);
+      return;
     }
     if (bytes >= DEC_BYTES * 0.98) { setBusy(true); setStage(`decoder downloaded (${gib(bytes)}) · building the WebGPU session (~10 s)`); }
     else { setProgress(0.3 + 0.6 * (bytes / DEC_BYTES)); setStage(`loading decoder · ${gib(bytes)} / ${gib(DEC_BYTES)}`); }
@@ -120,28 +145,16 @@ function instrumentGPU() {
   };
 }
 
-// ----------------------------------------------------------------------------- SVG partial rendering
-function extractSvg(text) {
-  const m = /<svg\b[\s\S]*?<\/svg>/.exec(text);
-  return m ? m[0] : null;
-}
-function repairPartial(text) {
-  const i = text.indexOf('<svg');
-  if (i < 0) return null;
-  let t = text.slice(i).replace(/<[^>]*$/, ''); // drop a trailing incomplete tag
-  if (/<\/svg>\s*$/.test(t)) return t;
-  // Close whatever is still open — any element, not only <g>: the model writes <defs><linearGradient>… first,
-  // and a single unclosed non-<g> element used to make every prefix inside <defs> unparseable (blank preview).
-  const stack = [];
-  for (const m of t.matchAll(/<(\/?)([a-zA-Z][\w:-]*)\b[^>]*?(\/?)>/g)) {
-    if (m[1]) { const k = stack.lastIndexOf(m[2]); if (k >= 0) stack.length = k; } // closing tag: pop to its match
-    else if (!m[3]) stack.push(m[2]);                                               // opening tag unless self-closing
-  }
-  for (let k = stack.length - 1; k >= 0; k--) t += `</${stack[k]}>`;
-  return t;
+// ----------------------------------------------------------------------------- SVG partial rendering (text side: svgtools.mjs)
+function parseError(svgText) {
+  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const err = doc.querySelector('parsererror');
+  if (!err) return null;
+  const m = /error on line \d+ at column \d+:\s*([^\n]{0,120})/.exec(err.textContent);
+  return m ? m[1].trim() : err.textContent.trim().slice(0, 120);
 }
 function renderSvg(svgText) {
-  const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const doc = new DOMParser().parseFromString(sanitizeXml(svgText), 'image/svg+xml');
   if (doc.querySelector('parsererror')) return false;
   const svg = doc.documentElement;
   svg.setAttribute('width', '100%');
@@ -206,6 +219,8 @@ async function init() {
     ui.gpu.textContent = `WebGPU · ${info.architecture || info.vendor || 'adapter'}${info.description ? ' · ' + info.description : ''}`;
     ui.gpurow.textContent = `max buffer ${((adapter.limits?.maxStorageBufferBindingSize || 0) / 2 ** 30).toFixed(2)} GiB · maxBufferSize ${((adapter.limits?.maxBufferSize || 0) / 2 ** 30).toFixed(2)} GiB`;
   } catch (e) { ui.gpu.textContent = 'WebGPU unavailable'; log(String(e), 'err'); return; }
+
+  setModelBase(await resolveModelBase());
 
   const t0 = performance.now();
   setStage('loading vocabulary');
@@ -289,21 +304,37 @@ async function run(file) {
 
     setStage('decoding');
     const stream = REPLAY ? null : detok.stream();
-    let text = '', n = 0, lastRender = 0, renderFailures = 0;
-    // Every 150 ms: raw panel + header counts + the live preview (whatever parses so far). Never a blank pane.
+    let text = '', n = 0, lastRender = 0, renderFailures = 0, lastParseError = '';
+    // Every 150 ms: raw panel + header counts + the live preview (whatever parses so far). Never a blank pane —
+    // and when it IS empty, the caption says exactly why (still inside <defs> / nothing drawable / parse error).
     const renderLive = (force = false) => {
       const now = performance.now();
       if (!force && now - lastRender < 150) return;
       lastRender = now;
       ui.raw.textContent = text; ui.raw.scrollTop = ui.raw.scrollHeight;
-      ui.rawinfo.textContent = `${text.length} chars`;
       const paths = (text.match(/<path\b/g) || []).length;
+      const grads = (text.match(/<(?:linear|radial)Gradient\b/g) || []).length;
+      ui.rawinfo.textContent = `${text.length} chars${grads ? ` · ${grads} gradient${grads === 1 ? '' : 's'}` : ''}`;
       const p = repairPartial(text);
       const drawn = p ? renderSvg(p) : false;
       if (p && !drawn) renderFailures++;
       // A prefix that is only <defs> parses fine but draws nothing: keep the caption until a shape is really on screen.
       const visible = drawn && ui.svgpane.querySelectorAll('svg :is(path,rect,circle,ellipse,polygon,polyline,line,image,text,use):not(defs *)').length > 0;
-      caption(visible ? null : `${text.length} chars so far · waiting for the first shape (the model writes <defs> before paths)`);
+      let why = null;
+      if (!visible) {
+        if (!p) why = `${text.length} chars · waiting for <svg>…`;
+        else if (!drawn) {
+          const msg = parseError(p);
+          if (msg && msg !== lastParseError) { lastParseError = msg; log(`preview parse error (keeping the last good preview): ${msg}`, 'warn'); }
+          why = `${text.length} chars · preview parse error · still decoding`;
+        } else {
+          const open = openElements(prefixOf(text)); // pre-repair: repairPartial has already closed everything
+          why = open.includes('defs') ? `${text.length} chars · still inside <defs> (${grads} gradient${grads === 1 ? '' : 's'} so far) · shapes follow`
+            : open.length ? `${text.length} chars · inside <${open[open.length - 1]}> · nothing drawable yet`
+            : `${text.length} chars · no drawable shapes yet`;
+        }
+      }
+      caption(why);
       ui.outinfo.textContent = visible ? `${text.length} chars · ${paths} path${paths === 1 ? '' : 's'} so far` : `${text.length} chars · no shapes yet`;
     };
     tick = setInterval(() => {
@@ -342,6 +373,7 @@ async function run(file) {
     const secs = (marks.end - marks.dec) / 1000;
     renderLive(true);
     finalSvg = extractSvg(text);
+    if (finalSvg && sanitizeXml(finalSvg) !== finalSvg) log('escaped a bare & or < in the output so the file is valid XML (the raw panel keeps the model\'s exact text)', 'warn');
     if (finalSvg && renderSvg(finalSvg)) {
       caption(null);
       ui.outinfo.textContent = svgInfo(finalSvg);
@@ -349,7 +381,8 @@ async function run(file) {
     } else {
       caption('incomplete SVG');
       ui.outinfo.textContent = 'incomplete SVG';
-      log('model output does not contain a complete <svg>…</svg>', 'warn');
+      const err = finalSvg ? parseError(finalSvg) : null;
+      log(`model output does not contain a parseable complete <svg>…</svg>${err ? `: ${err}` : ' (no closing tag before the run ended)'}`, 'warn');
     }
     const why = stopRequested ? 'stopped' : id === EOS ? (REPLAY ? 'replay' : 'eos') : 'max tokens';
     log(`decode ${n} tokens in ${secs.toFixed(1)} s = ${(n / secs).toFixed(1)} tok/s (${why}) · preview parse failures: ${renderFailures}`, stopRequested ? 'warn' : 'ok');
@@ -378,7 +411,7 @@ ui.stop.addEventListener('click', () => { stopRequested = true; setStage('stoppi
 ui.download.addEventListener('click', () => {
   if (!finalSvg) return;
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([finalSvg], { type: 'image/svg+xml' }));
+  a.href = URL.createObjectURL(new Blob([sanitizeXml(finalSvg)], { type: 'image/svg+xml' }));
   a.download = 'unlimited-svg-output.svg';
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
