@@ -2,6 +2,7 @@
 // Everything runs in this tab on WebGPU; no upload leaves the machine.
 import * as ort from './ort/ort.webgpu.min.mjs'; // scripts/build_site.sh copies the ORT-Web runtime here (gitignored)
 import { extractSvg, openElements, prefixOf, repairPartial, sanitizeXml } from './svgtools.mjs';
+import { CACHE_NAME, formatProgress, shouldRetry, retryDelayMs, mapLimit } from './modelfetch.mjs';
 import { loadImage, preparePixels } from './preprocess.mjs';
 import { loadVocab, createDetokenizer } from './detokenize.mjs';
 
@@ -24,11 +25,11 @@ const BOS = 0;
 // Model files live in ./models (local export). A deployed site ships config.json = {"models": "<https base>"} — the
 // Hugging Face repo for the public build — and ?models=<base> overrides both; resolved once in init().
 let ENC_DIR = './models/encoder', DEC_DIR = './models/decoder';
-let ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`, DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`, DEC_URL = '';
+let ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`, DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`;
 function setModelBase(base) {
   ENC_DIR = `${base}/encoder`; DEC_DIR = `${base}/decoder`;
   ENC_MODEL = `${ENC_DIR}/unlsvg-encoder-fp32.onnx`; DEC_MODEL = `${DEC_DIR}/unlsvg-decoder-fp16.onnx`;
-  DEC_URL = new URL(`${DEC_DIR}/`, location.href).href; // absolute: Resource Timing names are absolute URLs
+  ENC_MODEL = new URL(ENC_MODEL, location.href).href; DEC_DIR = new URL(`${DEC_DIR}/`, location.href).href; // absolute: Cache Storage keys
   log(`models: ${base}`);
 }
 async function resolveModelBase() {
@@ -81,34 +82,82 @@ function caption(msg) {
   capEl.textContent = msg;
 }
 
-// ----------------------------------------------------------------------------- decoder download progress
-// ORT fetches the 144 external files itself; those main-thread fetches are visible to the Resource Timing
-// API, so the first load shows bytes on the wire instead of a bar frozen at 30% for a minute.
-const DEC_BYTES = 5871881973, DEC_FILES = 145; // unlsvg-decoder-fp16.onnx + its 144 external files (5.87 GB, see README)
+// ----------------------------------------------------------------------------- model downloads
+// ORT's own fetches are opaque: a cross-origin host without Timing-Allow-Origin (Hugging Face) reports zero
+// bytes, and nothing persists between loads. So every model file is fetched here — streamed with bytes / rate /
+// ETA, retried on 429 and transient 5xx — and a complete read is stored in Cache Storage so later loads come
+// from disk. Only GETs to the model host leave the tab.
+const ENC_BYTES = 1603944488;                  // unlsvg-encoder-fp32.onnx (one file)
+const DEC_BYTES = 5871881973;                  // unlsvg-decoder-fp16.onnx + its 144 external files (see README)
 const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
-function trackDecoderDownload() {
-  performance.setResourceTimingBufferSize?.(600);
-  const seen = new Set();
-  let bytes = 0, files = 0, sizesHidden = false;
-  const timer = setInterval(() => {
-    for (const e of performance.getEntriesByType('resource')) {
-      if (seen.has(e.name) || !e.name.startsWith(DEC_URL)) continue;
-      seen.add(e.name); files++;
-      const n = e.encodedBodySize || 0; bytes += n;
-      // A cross-origin host without Timing-Allow-Origin reports 0 bytes: fall back to counting finished files.
-      if (files >= 1 && n === 0 && e.responseEnd > 0) sizesHidden = true;
-    }
-    if (sizesHidden) {
-      setBusy(true);
-      setStage(files >= DEC_FILES ? `decoder downloaded (${files} files) · building the WebGPU session (~10 s)` : `loading decoder · ${files} / ${DEC_FILES} files`);
-      if (files >= DEC_FILES) setProgress(0.9);
-      return;
-    }
-    if (bytes >= DEC_BYTES * 0.98) { setBusy(true); setStage(`decoder downloaded (${gib(bytes)}) · building the WebGPU session (~10 s)`); }
-    else { setProgress(0.3 + 0.6 * (bytes / DEC_BYTES)); setStage(`loading decoder · ${gib(bytes)} / ${gib(DEC_BYTES)}`); }
-  }, 250);
-  return () => clearInterval(timer);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DL = { bytes: 0, total: 0, t0: 0, lastUi: 0, fromCache: false, persisted: false, cacheState: 'off' }; // one phase at a time
+let modelCache = null;
+async function openModelCache() {
+  if (modelCache === null) { try { modelCache = await caches.open(CACHE_NAME); DL.cacheState = 'on'; } catch { modelCache = false; } }
+  return modelCache || null;
 }
+function dlStart(total) { Object.assign(DL, { bytes: 0, total, t0: performance.now(), lastUi: 0, fromCache: false }); }
+// Accounting only: DL.bytes += n; the phase's (bytes, total, bytes/s) callback fires at most every 100 ms
+// (always on completion) — one DOM write per 64 KB chunk kept the main thread busy for the whole download.
+function dlTick(n, onProgress) {
+  DL.bytes += n;
+  const now = performance.now();
+  if (!onProgress || (now - DL.lastUi < 100 && DL.bytes < DL.total)) return;
+  DL.lastUi = now;
+  const dt = (now - DL.t0) / 1000;
+  onProgress(DL.bytes, DL.total, DL.fromCache ? 0 : dt > 0.5 ? DL.bytes / dt : 0);
+}
+// Stream a body into one Uint8Array, preallocated when Content-Length is present (no 1.6 GB concat copy).
+async function readAll(res, onChunk) {
+  const len = Number(res.headers.get('Content-Length')) || 0;
+  let buf = len ? new Uint8Array(len) : null, inBuf = 0, total = 0;
+  const extra = [];
+  const reader = res.body.getReader();
+  for (let i = 0;; i++) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (buf && inBuf + value.byteLength <= len) { buf.set(value, inBuf); inBuf += value.byteLength; }
+    else { if (buf) { extra.push(buf.subarray(0, inBuf)); buf = null; } extra.push(value); } // wrong/absent length
+    total += value.byteLength; onChunk?.(value.byteLength);
+    // A fast source keeps the stream buffer full, so this loop would run entirely on microtasks and starve
+    // rendering; hand the event loop a turn every ~4 MB.
+    if ((i & 63) === 63) await new Promise((r) => setTimeout(r, 0));
+  }
+  if (buf) return buf;
+  const out = new Uint8Array(total); let o = 0;
+  for (const c of extra) { out.set(c, o); o += c.byteLength; }
+  return out;
+}
+class HttpError extends Error { constructor(status, retryAfter, file) { super(`HTTP ${status} fetching ${file}`); this.status = status; this.retryAfter = retryAfter; } }
+// One model file as bytes: Cache Storage first, else the network (up to 5 attempts); only complete reads get cached.
+// onBytes(n) receives chunk sizes for the phase's accounting (dlTick); it is not a progress callback.
+async function fetchModel(url, onBytes) {
+  const cache = await openModelCache();
+  const hit = cache && await cache.match(url).catch(() => null);
+  if (hit) { DL.fromCache = true; const buf = new Uint8Array(await hit.arrayBuffer()); onBytes?.(buf.byteLength); return buf; }
+  for (let attempt = 0, got = 0;; attempt++) {
+    let res, buf;
+    try {
+      res = await fetch(url);
+      if (!res.ok) throw new HttpError(res.status, res.headers.get('Retry-After'), url.split('/').pop());
+      buf = await readAll(res, (n) => { got += n; onBytes?.(n); });
+    } catch (e) {
+      DL.bytes -= got; got = 0; // the attempt is discarded, so are its bytes
+      try { await res?.body?.cancel(); } catch { /* already consumed */ }
+      if (attempt >= 4 || !shouldRetry(e?.status || 0)) throw e;
+      const wait = retryDelayMs(attempt, e?.retryAfter);
+      log(`${e?.status ? `HTTP ${e.status}` : e?.name || 'Error'} from the model host · retrying in ${Math.round(wait / 1000)} s`, 'muted');
+      await sleep(wait);
+      continue;
+    }
+    // Awaited on purpose: Cache Storage discards an entry whose body is still being written when the tab goes
+    // away, so an un-awaited put silently lost the 1.6 GB encoder whenever the page was left soon after "ready".
+    if (cache) await cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buf.byteLength) } })).catch(() => { DL.cacheState = 'quota'; });
+    return buf;
+  }
+}
+async function fetchModelJson(url) { return JSON.parse(new TextDecoder().decode(await fetchModel(url))); }
 
 // ----------------------------------------------------------------------------- WebGPU counters (proof of GPU residency)
 const G = { dispatch: 0, submit: 0, mapAsync: 0, mapMs: 0, buffers: 0 };
@@ -174,33 +223,44 @@ function svgInfo(svgText) {
 }
 
 // ----------------------------------------------------------------------------- sessions
-async function loadExternalData(dir) {
-  const locs = await (await fetch(`${dir}/external-data.json`)).json();
-  return locs.map((l) => ({ data: `${dir}/${l}`, path: l }));
+// 144 external files, four streams at a time (what a browser opens for ordinary resources; more only earns
+// 429s from HF). ORT takes blob: URLs for external data, so the bytes live in Chrome's blob store — disk-backed
+// once it exceeds its in-memory budget — instead of sitting in both the JS heap and the wasm heap.
+async function loadExternalData(dir, onProgress) {
+  const names = await fetchModelJson(`${dir}/external-data.json`);
+  const urls = await mapLimit(names, 4, async (name) => {
+    const bytes = await fetchModel(`${dir}/${name}`, (n) => dlTick(n, onProgress));
+    return URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  });
+  return names.map((path, k) => ({ data: urls[k], path }));
 }
-const kvNames = [];
-for (let i = 0; i < 2 * LAYERS; i++) kvNames.push(`${i % 2 === 0 ? 'k' : 'v'}${i >> 1}`); // k0, v0, k1, v1 ...
-const pastName = (n) => `past_${n.slice(1)}_${n[0]}`, newName = (n) => `new_${n.slice(1)}_${n[0]}`; // n = "k10" -> past_10_k (n[1] would drop the second digit)
-
-async function createEncoderSession() {
-  return ort.InferenceSession.create(ENC_MODEL, {
+async function createEncoderSession(onProgress, onBuild) {
+  dlStart(ENC_BYTES);
+  const bytes = await fetchModel(ENC_MODEL, (n) => dlTick(n, onProgress));
+  onBuild?.();
+  return ort.InferenceSession.create(bytes, {
     executionProviders: ['webgpu'], graphOptimizationLevel: 'all', logSeverityLevel: 2, logVerbosityLevel: 0,
   });
 }
-async function createDecoderSession() {
-  const externalData = await loadExternalData(DEC_DIR);
+async function createDecoderSession(onProgress, onBuild) {
+  dlStart(DEC_BYTES);
+  const model = await fetchModel(DEC_MODEL, (n) => dlTick(n, onProgress));
+  const externalData = await loadExternalData(DEC_DIR, onProgress);
   // KV + logits stay on the GPU and are fed straight back in; only `argmax` (default) lands on the CPU.
   const preferredOutputLocation = {};
   preferredOutputLocation.logits = 'gpu-buffer';
   for (const n of kvNames) preferredOutputLocation[newName(n)] = 'gpu-buffer';
-  const stopTracking = trackDecoderDownload();
+  onBuild?.();
   try {
-    return await ort.InferenceSession.create(DEC_MODEL, {
+    return await ort.InferenceSession.create(model, {
       executionProviders: ['webgpu'], graphOptimizationLevel: 'all', externalData, preferredOutputLocation,
       logSeverityLevel: 2, logVerbosityLevel: 0,
     });
-  } finally { stopTracking(); }
+  } finally { for (const e of externalData) URL.revokeObjectURL(e.data); }
 }
+const kvNames = [];
+for (let i = 0; i < 2 * LAYERS; i++) kvNames.push(`${i % 2 === 0 ? 'k' : 'v'}${i >> 1}`); // k0, v0, k1, v1 ...
+const pastName = (n) => `past_${n.slice(1)}_${n[0]}`, newName = (n) => `new_${n.slice(1)}_${n[0]}`; // n = "k10" -> past_10_k (n[1] would drop the second digit)
 
 function emptyPast() {
   const o = {};
@@ -233,22 +293,27 @@ async function init() {
   log(`vocab loaded (${((performance.now() - t0) / 1000).toFixed(1)} s)`);
   if (REPLAY) { setProgress(1); setStage('replay mode — drop an image'); return; }
 
-  setStage('loading encoder (1.6 GB, ~2 s)');
-  setProgress(0.1); setBusy(true);
+  // Downloads show real bytes/rate/ETA (or "from cache"); the session build is one opaque WebGPU call → busy bar.
+  navigator.storage?.persist?.().then((p) => { DL.persisted = p; }).catch(() => {});
+  const dlProgress = (label, from, span) => (b, tot, rate) => {
+    setStage(formatProgress(label, b, tot, rate, { cached: DL.fromCache })); setProgress(from + span * Math.min(1, b / tot));
+  };
+  const building = (what) => () => { setBusy(true); setStage(`${what} downloaded · building the WebGPU session (~10 s)`); };
   let t = performance.now();
-  encoder = await createEncoderSession();
+  encoder = await createEncoderSession(dlProgress('loading encoder', 0.1, 0.2), building('encoder'));
   setBusy(false);
-  log(`encoder session ready in ${((performance.now() - t) / 1000).toFixed(1)} s`, 'ok');
+  log(`encoder session ready in ${((performance.now() - t) / 1000).toFixed(1)} s${DL.fromCache ? ' (from cache)' : ''}`, 'ok');
 
-  setStage('loading decoder (5.87 GB)');
   setProgress(0.3);
   t = performance.now();
-  decoder = await createDecoderSession();
+  decoder = await createDecoderSession(dlProgress('loading decoder', 0.3, 0.6), building('decoder'));
   const loadS = (performance.now() - t) / 1000;
   setBusy(false);
-  log(`decoder session ready in ${loadS.toFixed(1)} s`, 'ok');
+  log(`decoder session ready in ${loadS.toFixed(1)} s${DL.fromCache ? ' (from cache)' : ''}`, 'ok');
   setProgress(1);
   setStage('ready — drop an image');
+  if (DL.cacheState !== 'on') log(`model cache unavailable (${DL.cacheState}) — every load downloads the weights again`, 'muted');
+  else if (navigator.storage?.estimate) navigator.storage.estimate().then(({ usage, quota }) => log(`model cache: ${gib(usage)} stored · ${gib(quota)} available · ${DL.persisted ? 'persistent' : 'evictable'}`)).catch(() => {});
 }
 
 async function run(file) {

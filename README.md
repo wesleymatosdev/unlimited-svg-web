@@ -91,8 +91,8 @@ python3 web/serve.py 8766
 
 Shell and weights live on different hosts — the weights cannot ship with a static site (Cloudflare Pages caps a file at 25 MiB; the decoder is 5.87 GB in 145 files):
 
-- **App shell** → Cloudflare Pages, https://vectorize.wmatos.dev. `scripts/build_site.sh` builds `dist/` (app files + `vocab.json` + the ORT-Web runtime copied from `node_modules`, plus `_headers`) and writes `config.json` = `{"models": "<weights base URL>"}` — the loader reads that in `init()`, and `?models=<base>` overrides it (e.g. `?models=./models` against a local export). Deploy: `wrangler pages deploy dist --project-name vectorize --branch main`.
-- **Weights** → Hugging Face, [`wesleymatosdev/Unlimited-SVG-ONNX`](https://huggingface.co/wesleymatosdev/Unlimited-SVG-ONNX) (MIT, `encoder/` + `decoder/`, same layout as `web/models/`): `hf upload wesleymatosdev/Unlimited-SVG-ONNX web/models/encoder encoder --repo-type model`, likewise `decoder`. HF answers `resolve/` with CORS for any origin but without `Timing-Allow-Origin`, so the bar counts finished files ("loading decoder · N / 145 files") rather than bytes; the browser's HTTP cache keeps the files for later visits.
+- **App shell** → Cloudflare Pages, https://vectorize.wmatos.dev. `scripts/build_site.sh` builds `dist/` (app files + `vocab.json` + the ORT-Web runtime copied from `node_modules`, plus `_headers`) and writes `config.json` = `{"models": "<weights base URL>"}` — the loader reads that in `init()`, and `?models=<base>` overrides it (e.g. `?models=./models` against a local export). The default base pins a HF commit (`HF_REV`, overridable) because the app caches weights by URL — a moving `main` would keep serving stale files. Deploy: `wrangler pages deploy dist --project-name vectorize --branch main`.
+- **Weights** → Hugging Face, [`wesleymatosdev/Unlimited-SVG-ONNX`](https://huggingface.co/wesleymatosdev/Unlimited-SVG-ONNX) (MIT, `encoder/` + `decoder/`, same layout as `web/models/`): `hf upload wesleymatosdev/Unlimited-SVG-ONNX web/models/encoder encoder --repo-type model`, likewise `decoder`. HF answers `resolve/` with CORS for any origin but without `Timing-Allow-Origin`, so ORT's own fetches would be invisible — the app downloads every file itself (`web/modelfetch.mjs` + `fetchModel`) with bytes / rate / ETA in the status line, retries on 429/5xx (HF rate-limits anonymous IPs), and stores complete files in **Cache Storage**: the second visit reads the 7.4 GB from disk ("encoder session ready … (from cache)") instead of the network. Expect a first load of minutes on a ~50–100 Mbit/s line (the encoder alone is 1.5 GB); the status line says how far along it is.
 - Nothing about the user's image changes: the browser fetches static weights and runs everything locally.
 
 ## Verify it
@@ -114,7 +114,8 @@ scripts/            export_encoder.py, export_decoder.py, reference.py, decode_f
                     compare_pixels.py, mps_bisect.py, build_site.sh (dist/ for Cloudflare Pages)
 unlsvg/             vendored upstream model code, MIT (c) Baidu, notice kept in unlsvg/LICENSE
                     (modeling_unlimitedsvg.py, modeling_deepseekv2.py, deepencoder.py, configuration, conversation)
-web/                app.mjs (pipeline + UI), svgtools.mjs (preview text helpers, unit-tested), preprocess.mjs,
+web/                app.mjs (pipeline + UI), svgtools.mjs (preview text helpers, unit-tested), modelfetch.mjs (download/
+                    cache helpers, unit-tested), preprocess.mjs,
                     detokenize.mjs, serve.py, index.html, vocab.json, package.json (onnxruntime-web ^1.22.0),
                     models/ + ort/ (gitignored: exported weights; ORT-Web runtime copied by build_site.sh),
                     test/ (harnesses + fixtures)
