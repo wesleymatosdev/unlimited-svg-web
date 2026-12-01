@@ -17,9 +17,13 @@ ort.env.wasm.wasmPaths = {
   mjs: new URL('./ort/ort-wasm-simd-threaded.jsep.mjs', import.meta.url).href,
   wasm: new URL('./ort/ort-wasm-simd-threaded.jsep.wasm', import.meta.url).href,
 }; // wasm glue (.mjs) + binary sit next to the bundle
+// Ask for the discrete GPU: on dual-GPU Windows laptops Chrome's default adapter can be the integrated one, which
+// makes this dispatch-bound decoder several times slower (and the UI would report the wrong adapter).
+ort.env.webgpu.powerPreference = 'high-performance';
 
 const LAYERS = 12, HEADS = 10, HEAD_DIM = 128;
-const EOS = 1n, IMAGE_TOKEN = 128815, IMAGE_SLOTS = 273, MAX_TOKENS = 8192;
+const EOS = 1n, IMAGE_TOKEN = 128815, IMAGE_SLOTS = 273;
+const MODEL_CONTEXT = 32768; // unlsvg/config.json max_position_embeddings: the positions the model was trained for
 const TEXT_IDS = [125430, 28];            // " SVG:"  (reference/1024/prompt.json)
 const BOS = 0;
 // Model files live in ./models (local export). A deployed site ships config.json = {"models": "<https base>"} — the
@@ -51,6 +55,14 @@ const ui = {
 // (dev seam: lets the streaming preview / raw panel be exercised in a tab that holds no GPU memory).
 const PARAMS = new URLSearchParams(location.search);
 const REPLAY = PARAMS.get('replay'), REPLAY_TOKPS = Number(PARAMS.get('tokps')) || 21, REPLAY_PREFILL = Number(PARAMS.get('prefill')) || 0;
+// ?max_tokens=N = new tokens to generate (what the status bar counts; upstream's max_new_tokens), clamped to the
+// model's context minus the prompt. Default: that whole room. Upstream's demo defaults to 8192; dense images exceed
+// it, and the run used to end as a silent truncation.
+const MAX_TOKENS_PARAM = Number(PARAMS.get('max_tokens'));
+function tokenBudget(promptLen) {
+  const room = MODEL_CONTEXT - promptLen;
+  return MAX_TOKENS_PARAM > 0 ? Math.min(Math.floor(MAX_TOKENS_PARAM), room) : room;
+}
 
 // ----------------------------------------------------------------------------- logging
 function log(msg, cls = '') {
@@ -278,7 +290,7 @@ async function init() {
   instrumentGPU();
   if (!navigator.gpu) { ui.gpu.textContent = 'WebGPU unavailable'; log('navigator.gpu is missing — WebGPU must be enabled in this browser.', 'err'); return; }
   try {
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }); // same choice ORT makes (env.webgpu.powerPreference)
     if (!adapter) throw new Error('requestAdapter() returned null');
     const info = adapter.info || {};
     ui.gpu.textContent = `WebGPU · ${info.architecture || info.vendor || 'adapter'}${info.description ? ' · ' + info.description : ''}`;
@@ -423,7 +435,9 @@ async function run(file) {
         renderLive(true);
       }
     } else {
-      while (id !== EOS && n < MAX_TOKENS && !stopRequested) {
+      const promptLen = promptIds().length, maxNew = tokenBudget(promptLen); // ?max_tokens=, else the context minus the prompt
+      if (MAX_TOKENS_PARAM > 0) log(`token budget: ${maxNew} new tokens (?max_tokens=${MAX_TOKENS_PARAM}${maxNew < MAX_TOKENS_PARAM ? ', clamped to the model context' : ''})`);
+      while (id !== EOS && n < maxNew && !stopRequested) {
         text += stream.push(Number(id));
         n++;
         renderLive();
@@ -441,6 +455,7 @@ async function run(file) {
     clearInterval(tick); tick = null;
     lap('end');
     const secs = (marks.end - marks.dec) / 1000;
+    if (secs > 0) { ui.tps.textContent = `${(n / secs).toFixed(1)} tok/s`; ui.tok.textContent = `${n} tokens · ${secs.toFixed(1)} s`; } // the ticker's last beat may never fire on short runs
     renderLive(true);
     finalSvg = extractSvg(text);
     if (finalSvg && sanitizeXml(finalSvg) !== finalSvg) log('escaped a bare & or < in the output so the file is valid XML (the raw panel keeps the model\'s exact text)', 'warn');
@@ -454,10 +469,17 @@ async function run(file) {
       const err = finalSvg ? parseError(finalSvg) : null;
       log(`model output does not contain a parseable complete <svg>…</svg>${err ? `: ${err}` : ' (no closing tag before the run ended)'}`, 'warn');
     }
-    const why = stopRequested ? 'stopped' : id === EOS ? (REPLAY ? 'replay' : 'eos') : 'max tokens';
+    const why = stopRequested ? 'stopped' : (id === EOS || REPLAY) ? (REPLAY ? 'replay' : 'eos') : 'token limit';
+    if (why === 'token limit') {
+      const capped = MAX_TOKENS_PARAM > 0 && MAX_TOKENS_PARAM < MODEL_CONTEXT;
+      const limit = capped ? `?max_tokens=${MAX_TOKENS_PARAM}` : `the model's ${MODEL_CONTEXT}-token context minus the ${promptIds().length}-token prompt`;
+      caption('truncated at the token limit');
+      ui.outinfo.textContent = `incomplete SVG · truncated after ${n} tokens (${limit})`;
+      log(`stopped at the token limit after ${n} tokens — ${limit}${capped ? '; raise it with ?max_tokens=' : '; the model cannot produce more in one run'}. The SVG is cut off where it stopped.`, 'warn');
+    }
     log(`decode ${n} tokens in ${secs.toFixed(1)} s = ${(n / secs).toFixed(1)} tok/s (${why}) · preview parse failures: ${renderFailures}`, stopRequested ? 'warn' : 'ok');
     ui.timing.textContent = `preprocess ${((marks.enc - marks.start) / 1000).toFixed(2)} s · encoder ${((marks.prefill - marks.enc) / 1000).toFixed(2)} s · prefill ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s · total ${((marks.end - marks.start) / 1000).toFixed(1)} s`;
-    setStage(`done · ${why}`);
+    setStage(why === 'token limit' ? 'truncated · token limit' : `done · ${why}`);
     const buf = `GPU: ${G.dispatch.toLocaleString()} dispatches · ${G.submit.toLocaleString()} submits · ${G.buffers.toLocaleString()} buffers created · mapAsync ${G.mapAsync} (${G.mapMs.toFixed(0)} ms)`;
     ui.gpurow.textContent += ` · ${buf}`;
     log(buf);

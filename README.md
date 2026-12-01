@@ -15,8 +15,10 @@ image file
                                           newlines + view separator → [1,273,1280] fp16
   → prefill (decoder ONNX)               prompt [0] + [128815]×273 + [125430, 28] = 276 tokens;
                                           vision embeddings spliced in-graph; → logits + 24 KV pairs
-  → streaming decode (decoder ONNX)      greedy argmax, eos id 1, max 8192 tokens; KV + logits stay
-                                          on the GPU ('gpu-buffer') and are fed straight back
+  → streaming decode (decoder ONNX)      greedy argmax, eos id 1; new tokens up to the model's 32,768
+                                          context minus the prompt (upstream's demo caps at 8192; `?max_tokens=N`
+                                          lowers it). A run ends as eos / token limit / stopped and the UI says which.
+                                          KV + logits stay on the GPU ('gpu-buffer') and are fed straight back
   → detokenize (web/detokenize.mjs)      pure-JS DeepSeek byte-level BPE, incremental UTF-8
   → SVG                                  regex /<svg\b[\s\S]*?<\/svg>/, live partial render while decoding
 ```
