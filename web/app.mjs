@@ -10,7 +10,12 @@ import { loadVocab, createDetokenizer } from './detokenize.mjs';
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
 ort.env.logLevel = 'warning';
-ort.env.wasm.wasmPaths = './ort/'; // wasm glue (.mjs) + binary sit next to the bundle
+// ORT 1.22 resolves a *string* wasmPaths against its own script URL (./ort/), which doubled the path
+// (…/ort/ort/…) and left InferenceSession.create() pending forever. Pass exact URLs instead.
+ort.env.wasm.wasmPaths = {
+  mjs: new URL('./ort/ort-wasm-simd-threaded.jsep.mjs', import.meta.url).href,
+  wasm: new URL('./ort/ort-wasm-simd-threaded.jsep.wasm', import.meta.url).href,
+}; // wasm glue (.mjs) + binary sit next to the bundle
 
 const LAYERS = 12, HEADS = 10, HEAD_DIM = 128;
 const EOS = 1n, IMAGE_TOKEN = 128815, IMAGE_SLOTS = 273, MAX_TOKENS = 8192;
