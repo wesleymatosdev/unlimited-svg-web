@@ -6,3 +6,10 @@ web/models/
 *.log
 __pycache__/
 .DS_Store
+
+# regenerable binary intermediates (scripts/reference.py, scripts/dump_fixtures.py, model_bisect)
+reference/**/*.npy
+reference/**/*.npz
+web/test/fixtures/**/*.bin
+web/test/fixtures/*.npy
+web/test/fixtures/*_input.png

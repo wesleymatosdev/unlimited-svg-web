@@ -1,296 +1,128 @@
----
-pipeline_tag: image-text-to-text
-tags:
-- baidu
-- vision-language
-license: mit
-library_name: transformers
----
-<div align="center">
+# Unlimited-SVG in the browser
 
-<img src="assets/logo.png" width="40%" alt="Baidu Inc." />
+Run [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) — an image-to-SVG vision-language model (SAM-ViT-B + CLIP-L-14 encoder feeding a DeepseekV2-style 12-layer MHA decoder with 64 routed + 2 shared experts, top-6 routing, vocab 129280, hidden 1280) — entirely in the browser with ONNX Runtime Web 1.22.0 on WebGPU. Images never leave the machine: preprocessing, encoder, decoder and detokenization all run in the tab; the dev server is a static file server bound to 127.0.0.1 only (`web/serve.py`).
 
-</div>
+## Pipeline
 
-<hr>
+```
+image file
+  → preprocess (web/preprocess.mjs)      EXIF transpose → alpha over white → ImageOps.pad
+                                          letterbox to 1024×1024, gray (127,127,127) fill,
+                                          Pillow-exact bicubic, (x/255−0.5)/0.5 → [1,3,1024,1024] fp32
+  → encoder ONNX (web/models/encoder/)   SAM-ViT-B → [1,1024,16,16]; CLIP-L-14 with SAM features
+                                          injected at blocks 2,5,8,11 → [1,257,1024]; concat(clip[:,1:],
+                                          sam.flatten) → [1,256,2048] → Linear(2048→1280) → row
+                                          newlines + view separator → [1,273,1280] fp16
+  → prefill (decoder ONNX)               prompt [0] + [128815]×273 + [125430, 28] = 276 tokens;
+                                          vision embeddings spliced in-graph; → logits + 24 KV pairs
+  → streaming decode (decoder ONNX)      greedy argmax, eos id 1, max 8192 tokens; KV + logits stay
+                                          on the GPU ('gpu-buffer') and are fed straight back
+  → detokenize (web/detokenize.mjs)      pure-JS DeepSeek byte-level BPE, incremental UTF-8
+  → SVG                                  regex /<svg\b[\s\S]*?<\/svg>/, live partial render while decoding
+```
 
-<h1 align="center">Unlimited SVG Works</h1>
+Status is shown live in the page: encoder session, prefill timing, tok/s, and WebGPU counters (dispatches / submits / buffers / mapAsync) from prototype instrumentation in `web/app.mjs`.
 
-<div align="center">
-  <a href="https://github.com/baidu/Unlimited-SVG">
-    <img alt="GitHub" src="https://img.shields.io/badge/GitHub-Code-181717?logo=github&logoColor=white" />
-  </a>
-  <a href="https://huggingface.co/baidu/Unlimited-SVG">
-    <img alt="Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-ffc107?color=ffc107&logoColor=white" />
-  </a>
- <a href="https://modelscope.cn/models/baidu/Unlimited-SVG">
-   <img src="https://img.shields.io/badge/ModelScope-Model-624aff?logo=modelscope" />
- </a> 
-  <a href="https://Unlimited-SVG.github.io" target="_blank">
-    <img alt="Blog" src="https://img.shields.io/badge/Blog-Unlimited--SVG-5B5BD6?logo=gitbook&logoColor=white" />
-  </a>
-  <a href="https://x.com/Baidu_Inc" target="_blank">
-    <img alt="Twitter Follow" src="https://img.shields.io/badge/Twitter-Baidu Inc.-white?logo=x&logoColor=white" />
-  </a>
-</div>
+## Status
 
-<h3 align="center">Unlimited SVG Works: Trace On — Projection of Visual Worlds into SVG-Anything.</h3>
+| Area | Status |
+|---|---|
+| Preprocessing (Pillow-exact in JS) | **Works** — `web/preprocess.mjs`, with a bit-exact `resample: 'pil'` bicubic path; default `'canvas'` path can differ from Pillow by a few pixel units (preprocess.mjs header) |
+| Encoder export with real weights | **Works** — `web/models/encoder/unlsvg-encoder-fp32.onnx`, 1.60 GB, 5972 nodes, validated (logs/export-encoder.log) |
+| Encoder numerics vs torch fp32 | **Verified** — ONNX Runtime CPU vs torch fp32: max&#124;Δ&#124; 0.00122, mean 4e-6, cosine 1.000011 (logs/export-encoder.log:36) |
+| Decoder perf (random-weight spike, shapes exact) | 16.4–18.7 tok/s (notes/spike-results.md); the real-weight export measures the same (below) |
+| Decoder export with real weights | **Works** — `web/models/decoder/unlsvg-decoder-fp16.onnx` + 144 external files, 5.87 GB, 4,315 nodes, 26 inputs / 26 outputs, 32 op types (WebGPU kernels throughout; TopK falls back to CPU). `--mode validate` gates the exporter's own model against the independent reference run (prefill logits max&#124;Δ&#124; 0.00, 16/16 greedy ids), then checks the fp32 graph math (max&#124;Δ&#124; 0.0000) and the fp16 wrapper (16/16 ids; logit noise 0.13 max against a 31.3 top-1/top-2 margin) |
+| Browser end-to-end (real weights, WebGPU) | **Works** — logo.png: preprocess 0.07 s · encoder 0.66 s · prefill 14.95 s · 1,514 tokens at 20.8 tok/s · **88.5 s total** → complete SVG (15 paths, 3.4 KB), Download enabled. illustration.png: 743 tokens at 21.9 tok/s · **48.6 s total** → complete SVG (11 paths), visually indistinguishable from the fp32 CPU trace (reference/browser/*-webgpu/). The decoder harness reproduces the fp32 CPU reference's first 16 ids exactly and holds ~50 ms/token flat over 600 steps |
+| PyTorch reference harness on MPS | **Fixed** — the degenerate output was a PyTorch MPS bug (in-place `masked_scatter_` with an MPS-resident mask writes garbage), patched in `unlsvg/modeling_unlimitedsvg.py` (notes/pytorch-mps-masked-scatter-bug.md). CPU fp32 remains the ground truth |
 
-<div align="center">
+## Requirements
 
+- macOS + Chrome with WebGPU (the spike was measured on Chrome/WebGPU; ORT-Web 1.22.0).
+- Memory: the browser's GPU process holds ~10 GB with the decoder session alone and ~21 GB with both app sessions loaded, with a transient peak of ~27 GB while a session is being created (model bytes copied into wasm, then uploaded). Measured with `footprint -p <gpu-process pid>`; `ps` RSS does not show this memory. Needs ≥32 GB unified memory in practice.
+- ~15 GB disk: checkpoint 6.7 GB (`weights/hf/model-00001-of-000001.safetensors`, 6,672,547,088 bytes) + encoder ONNX 1.6 GB + decoder ONNX 5.87 GB (+ ~0.5 GB of reference outputs).
+- Python 3 (venv) for the export scripts; Node only for the pure-helper unit tests (`node --test web/test/*.test.mjs`).
 
-<img src="assets/unlimited-svg-case-studies.gif" width="100%" alt="Unlimited-SVG case studies" />
-
-</div>
-
-
-## Release
-- [2026/12/01] 🤝 Thanks to [AK](https://x.com/_akhaliq) and [Hugging Face](https://huggingface.co/) for creating a demo for us. It is now available at [Hugging Face Spaces](https://huggingface.co/spaces/akhaliq/Unlimited-SVG-ZeroGPU).
-- [2026/12/01] 🤝 Thanks to the [ModelScope community](https://github.com/modelscope) for their support. Our model is now available at [ModelScope](https://modelscope.cn/models/baidu/Unlimited-SVG).
-- [2026/12/01] 🚀 We present [Unlimited-SVG](https://github.com/baidu/Unlimited-SVG/), a multimodal model that redraws any image as a structured, editable SVG using just 0.5B activated parameters.
-
-## Overview
-
-Generating a complete SVG for a complex image often exceeds 10,000 tokens—a long-context regime where large models quickly become slow and prohibitive. Built on DeepSeek-OCR, Unlimited SVG breaks this bottleneck from both ends.
-
-On the input side, DeepEncoder compresses an entire 2048 × 2048 image into just 1024 vision tokens while preserving fine details such as small text, thin strokes, and exact spatial coordinates—dramatically shrinking the visual prefix before decoding even begins.
-
-On the decoding side, its mixture-of-experts (MoE) architecture activates only ~0.5B parameters per token. Minimal visual prefix meets sparse active compute: Unlimited SVG sustains real-time generation well past 10,000 tokens—making long-horizon, complex SVG conversion practical on a compact, locally deployable model rather than relying on heavy frontier APIs like GPT-6.2 Astra and Claude Fable 5.2.
-
-## Inference
-
-Run from the repository root on x86-64 Linux with `uv`, a compatible NVIDIA
-driver, and a free BF16-capable GPU. Use the Hugging Face model `baidu/Unlimited-SVG`, which supports
-2048 × 2048 global inference. Both examples use `ImageOps.pad` to resize
-the long edge to 2048 pixels while preserving the aspect ratio, then center
-the image on a gray **2048 × 2048** canvas without tiling. Transparent pixels
-are composited onto white first, so images with alpha do not turn black.
-
-### Temperature
-
-Both examples run greedily by default (`do_sample=False` in Transformers,
-`temperature=0` in vLLM) for deterministic output. Tune the sampling
-temperature to the image type:
-
-- **CAD, diagrams, charts, and other images that need exact detail
-  consistency**: keep the temperature low (e.g., `0–0.3`) to preserve
-  precise geometry and text.
-- **Natural scenes and photos**: raise the temperature (e.g., `0.5–0.8`) to
-  avoid repetitive loops and encourage more varied strokes.
-
-To sample with Transformers, pass `do_sample=True` and a `temperature`
-instead of the greedy override above; with vLLM, set `temperature` in the
-request.
-
-### Transformers
-
-Install dependencies.
+## Run it
 
 ```bash
-uv venv .venv-svg-hf --python 3.12
-uv pip install --python .venv-svg-hf/bin/python \
-  torch==2.6.0 torchvision==0.21.0 transformers==4.46.3 tokenizers==0.20.3 \
-  safetensors==0.8.0 pillow==13.0.0 einops==0.8.2 addict==2.4.0 \
-  easydict==1.14 accelerate==1.16.0 requests==2.34.2 \
-  huggingface_hub==0.36.0
+# 1. Download the checkpoint (~7 GB; the two env vars speed the download up)
+HF_HUB_ENABLE_HF_TRANSFER=1 HF_HUB_DISABLE_XET=1 \
+  hf download baidu/Unlimited-SVG --local-dir weights/hf
+
+# 2. Python venv + deps used by the scripts
+python3 -m venv .venv
+.venv/bin/pip install torch safetensors onnx onnxruntime numpy addict pillow transformers
+
+# 3. Export the encoder (real weights, validated)
+.venv/bin/python scripts/export_encoder.py --mode both
+
+# 4. Generate the fp32 CPU reference the decoder gates check against (16.7 GB RAM, ~1 min)
+.venv/bin/python scripts/reference.py --image weights/hf/assets/logo.png --size 1024 \
+  --device cpu --dtype fp32 --max-new-tokens 8192 --out reference/logo-1024-fp32cpu
+
+# 5. Validate, then export the decoder (11–13 GB RAM). validate refuses to export unless its
+#    own model reproduces the reference run's prefill logits and greedy ids.
+.venv/bin/python scripts/export_decoder.py --mode validate
+.venv/bin/python scripts/export_decoder.py --mode export
+
+# 6. Web dependencies (onnxruntime-web ^1.22.0, web/package.json)
+cd web && npm ci && cd ..
+
+# 7. Serve (127.0.0.1 only — correct MIME for .mjs/.wasm/.onnx)
+python3 web/serve.py 8766
+
+# 8. Open http://127.0.0.1:8766/ and drop an image (sessions load in ~20 s, a logo takes ~90 s)
 ```
 
-Save the following code as `infer_hf.py`.
+## Verify it
 
-```python
-import re
-import sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from xml.etree import ElementTree
+- `scripts/reference.py` — ground truth on the real checkpoint: reproduces the official path (plain prompt `<image> SVG:`, global view only, gray-fill pad, pure greedy) on CPU fp32 and dumps every intermediate the port must reproduce (`reference/<name>/pixels.npy`, `vision_embeds.npy`, `prefill_logits.npy`, `gen_ids.json`, `output.txt/.svg`, `timing.json`). The browser port is validated against this CPU fp32 reference; `reference/logo-1024-fp32cpu/` is the one the gates and fixtures read.
+- `web/test/decoder.html` — decoder harness on the real 5.87 GB graph (default) or the synthetic contract model (`?model=../models/decoder-tiny&steps=4`); `?steps=600` for a long run. Checks prefill argmax + logits against `fixtures/decoder/prefill_logits.bin`, decodes N steps feeding the GPU-resident KV back, compares ids with the reference `gen_ids.json`, reports cold/warm prefill and per-50-step decode buckets.
+- `web/test/encoder.html` — encoder harness: pixels → `vision_embeds` on WebGPU vs the ORT-CPU fixture (cosine 0.999999996, per-row min 0.9999998), plus the JS preprocess vs the Python-prepared pixels (bit-exact with `resample: 'pil'`).
+- `node --test web/test/*.test.mjs` (glob, not the directory — Node 26 rejects the dir form): `detokenize.test.mjs` 96 checks vs HF `tokenizer.decode` including the real 1,357-token SVG stream; `preprocess.test.mjs` 15 checks vs Pillow/torch fixtures (`web/test/generate_fixtures.py`); `fp16.test.mjs` 11.
+- `scripts/export_encoder.py --mode validate` — re-runs the ONNX-vs-torch comparison logged in logs/export-encoder.log.
+- `scripts/export_decoder.py --mode validate` — phase A: exporter model vs the independent reference (hard gates: prefill logits max&#124;Δ&#124; ≤ 1e-2, all greedy ids), phase B: fp32 2-layer graph math, phase C: full fp16 wrapper vs fp32 ids.
+- `scripts/model_bisect.py --mode official|mine` — per-layer hidden-state bisect between the HF-loaded model and the exporter's `build_model()` (found the zeroed RoPE tables).
+- `scripts/mps_bisect.py` (→ logs/mps-bisect.log) — layer-by-layer CPU-vs-MPS comparison used while chasing the MPS bug.
 
-import torch
-from PIL import Image, ImageOps
-from huggingface_hub import snapshot_download
-from safetensors import safe_open
-from safetensors.torch import load_file
-from transformers import AutoModel, AutoTokenizer
+## Repo layout
 
-model_name = "baidu/Unlimited-SVG"
-image_path = sys.argv[1]
-
-
-def flatten_alpha(image):
-    """Composite transparent pixels onto white so they do not turn black."""
-    if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
-        return image.convert("RGB")
-    rgba = image.convert("RGBA")
-    white = Image.new("RGB", rgba.size, (255, 255, 255))
-    white.paste(rgba, mask=rgba.getchannel("A"))
-    return white
-
-
-model_path = snapshot_download(model_name)
-tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-options = {"low_cpu_mem_usage": True}
-weights = list(Path(model_path).glob("model*.safetensors"))
-if len(weights) == 1:
-    with safe_open(weights[0], framework="pt", device="cpu") as shard:
-        metadata = shard.metadata()
-    if metadata is None:
-        options = {"low_cpu_mem_usage": False, "state_dict": load_file(weights[0])}
-
-model = AutoModel.from_pretrained(
-    model_path, trust_remote_code=True, use_safetensors=True,
-    torch_dtype=torch.bfloat16, attn_implementation="eager", **options,
-).eval().cuda()
-original_generate = model.generate
-
-def generate(*args, **kwargs):
-    kwargs.pop("temperature", None)
-    kwargs.update(max_new_tokens=30000, no_repeat_ngram_size=0,
-                  do_sample=False, repetition_penalty=1)
-    return original_generate(*args, **kwargs)
-
-model.generate = generate
-with TemporaryDirectory() as directory:
-    prepared = Path(directory) / "input.png"
-    with Image.open(image_path) as image:
-        ImageOps.pad(
-            flatten_alpha(ImageOps.exif_transpose(image)), (2048, 2048),
-            method=Image.Resampling.BICUBIC, color=(127, 127, 127),
-        ).save(prepared)
-    with torch.inference_mode():
-        raw = model.infer(
-            tokenizer, prompt="<image> SVG:", image_file=str(prepared),
-            output_path=directory, base_size=2048, image_size=2048,
-            crop_mode=False, eval_mode=True,
-        )
-
-Path("output.txt").write_text(raw, encoding="utf-8")
-match = re.search(r"<svg\b.*?</svg>", raw, re.DOTALL)
-if match is None:
-    raise RuntimeError("Incomplete SVG. See output.txt.")
-svg = match.group()
-ElementTree.fromstring(svg)
-Path("output.svg").write_text(svg, encoding="utf-8")
+```
+scripts/            export_encoder.py, export_decoder.py, reference.py, decode_from.py,
+                    compare_pixels.py, mps_bisect.py
+unlsvg/             vendored upstream model code (modeling_unlimitedsvg.py, modeling_deepseekv2.py,
+                    deepencoder.py, configuration, conversation)
+web/                app.mjs (pipeline + UI), preprocess.mjs, detokenize.mjs, serve.py, index.html,
+                    vocab.json, package.json (onnxruntime-web ^1.22.0), models/ (gitignored),
+                    test/ (harnesses + fixtures)
+notes/              spike-results.md, encoder-and-prompt-spec.md, webgpu-op-coverage.md, port-notes.md
+reference/          per-size reference intermediates from scripts/reference.py
+logs/               export/validation/bisect logs (gitignored)
+weights/hf/         HF checkpoint download (gitignored; contains the upstream LICENSE + README)
 ```
 
-```bash
-CUDA_VISIBLE_DEVICES=0 .venv-svg-hf/bin/python infer_hf.py /path/to/image.png
-```
+`.gitignore` excludes `.venv/`, `weights/`, `web/node_modules/`, `web/models/`, `*.onnx`, `*.log` — i.e. everything multi-GB is local-only.
 
-The first run downloads the model weights from Hugging Face and stores them in
-the local Hugging Face cache. Subsequent runs reuse the cached files.
+## Design decisions
 
-### vLLM
+- **One unified decoder graph** (prefill + incremental decode in a single ONNX file, `forward(input_ids[1,T], vision_embeds[1,273,1280], past_{i}_k/v[1,10,P,128]) → logits[1,1,V], argmax[1], new_{i}_k/v[1,10,P+T,128]`): one ORT-Web session and one ~12 GB GPU residency instead of two (scripts/export_decoder.py docstring). The vision splice is done in-graph via `Where(input_ids == 128815, vision_embeds[cumsum(mask)-1], embed(input_ids))` using Equal/CumSum/Gather/Where — all with WebGPU kernels; concat-style splicing is preferred over `masked_scatter_`/ScatterND, which is poorly supported on WebGPU (scripts/export_decoder.py docstring; notes/encoder-and-prompt-spec.md §7).
+- **Encoder fp32, decoder fp16**: the encoder runs once per image (~401M params, 1.6 GB) and fp32 avoids overflow questions in the ViT attention sums; its output is cast to fp16 at the end, exactly matching the decoder graph's `vision_embeds` input (scripts/export_encoder.py docstring; logs/export-encoder.log:5). The decoder is fp16 for size/traffic (5.87 GB in the spike), with fp16-vs-fp32 greedy agreement checked by `--mode validate` before export.
+- **KV on GPU**: `preferredOutputLocation: 'gpu-buffer'` for logits + all 24 KV outputs, fed straight back as inputs (web/app.mjs `createDecoderSession`). Downloading the KV every token cost ~9 ms/tok (68 MB) in the spike (notes/spike-results.md).
+- **Pillow-exact resampling in JS**: the encoder is resolution- and fill-sensitive; Chrome's canvas `imageSmoothingQuality='high'` uses a windowed/Mitchell-like filter, not Pillow's bicubic convolution, so `preprocess.mjs` implements `resampleBicubicPIL()` plus Python round-half-to-even (`pyRound`) for the `ImageOps.pad` geometry (web/preprocess.mjs header).
+- **Pure-JS DeepSeek BPE detokenizer**: zero dependencies, no tokenizer.wasm; mirrors HF decoding (inverse bytes_to_unicode map, incremental UTF-8 with `{stream:true}`, added tokens decode literally, stop before EOS id 1) so it can stream tokens into the live SVG preview (web/detokenize.mjs header).
+- **Hard gates before export**: `build_model()` loads on the meta device with `assign=True`, so the 13 GB fp32 model never exists twice. That path leaves non-persistent buffers uninitialised — the 12 rotary `inv_freq` tables came out as zeros, i.e. RoPE silently disabled and logits off by 28 — so `build_model` recomputes them, and `--mode validate` refuses to export unless the exporter's model reproduces the independently loaded reference run (prefill logits + greedy ids). A wrapper-vs-its-own-upstream check alone passed at Δ 0.0000 while both were wrong.
+- **Explicit `dispose()` of GPU-resident outputs**: ORT-Web 1.22 never releases `gpu-buffer` outputs by itself; in the KV feedback loop the GPU process grew to 43 GB and generation stalled at ~830 tokens with no error. `app.mjs` disposes the previous step's outputs once the next run has consumed them as inputs (~50 ms/token flat over 600 steps, ~10 GB footprint).
+- **In-graph RoPE from `inv_freq`**: cos/sin are computed in the graph (Sin/Cos have WebGPU kernels) instead of tracing the upstream's 163,840-row cache tables — as a broadcast `Mul`, because `torch.outer` traces to Einsum, which has no WebGPU kernel.
 
-Install dependencies.
+## Known limitations
 
-```bash
-uv venv .venv-svg-vllm --python 3.12
-uv pip install --python .venv-svg-vllm/bin/python \
-  vllm==0.33.0 torch==2.14.0 nvidia-cudnn-cu13==9.24.0.43 \
-  openai==3.60.0 pillow==13.0.0
-```
+- **TopK CPU fallback**: ORT-Web 1.22 has no WebGPU kernel for TopK (or ScatterElements) → 12 CPU round-trips per run; in the spike that was 11 mapAsync per token, ≈47 ms of the 61 ms token time (notes/spike-results.md; scripts/export_decoder.py docstring). The real-weight graph lands at ~50 ms/token. Planned fix: 6 × (ArgMax + mask + Gather) at export time, all with WebGPU kernels.
+- **Prefill is 15–22 s** for the 276-token prompt on WebGPU: the sparse MoE path gathers expert weights per token slot at T=276. A dense all-experts prefill (compute all 64 experts for all tokens, then select) reads the same weights once and should take ~1–2 s; not implemented.
+- **Memory**: ~10 GB GPU-process footprint for 5.87 GB of weights with the decoder session alone, ~21 GB with both app sessions, transient ~27 GB during session creation (measured with `footprint`). 16 GB devices are out.
+- **fp16 drift over a full generation**: the first 16 tokens match the fp32 CPU reference exactly; the greedy paths then diverge at a numeric coordinate (~156 chars in: `y1="494"` vs `"495"`), giving a different but complete SVG (1,514 tokens / 15 paths vs 1,357 / 22). Both render the logo recognisably; the trace quality (wavy glyph strokes) is the model's, not the port's.
+- **1024×1024 global view only, no crops**: the port targets the `crop_mode=False` path at 1024 (273 vision slots); the upstream 2048 path (1057 slots) and crop tiling are not implemented (notes/encoder-and-prompt-spec.md §1, §3).
 
-Set the server image processor to 2048 × 2048 without tiling.
+## License
 
-```bash
-.venv-svg-vllm/bin/python - <<'PY'
-import re
-import sysconfig
-from pathlib import Path
-
-path = Path(sysconfig.get_path("purelib")) / "vllm/transformers_utils/processors/deepseek_ocr.py"
-source = path.read_text()
-for name, value in {"BASE_SIZE": 2048, "IMAGE_SIZE": 2048, "CROP_MODE": False}.items():
-    source, count = re.subn(rf"^{name} = .+$", f"{name} = {value}", source, flags=re.M)
-    if count != 1:
-        raise RuntimeError(f"Cannot configure {name}")
-temporary = path.with_suffix(".py.tmp")
-temporary.write_text(source)
-temporary.replace(path)
-PY
-```
-
-Start the server in a terminal.
-
-```bash
-VLLM_CUDNN_LIB="$PWD/.venv-svg-vllm/lib/python3.12/site-packages/nvidia/cudnn/lib"
-LD_LIBRARY_PATH="$VLLM_CUDNN_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  CUDA_VISIBLE_DEVICES=0 VLLM_USE_V2_MODEL_RUNNER=0 TRITON_ALLOW_NON_CONSTEXPR_GLOBALS=1 \
-  .venv-svg-vllm/bin/vllm serve baidu/Unlimited-SVG \
-  --served-model-name Unlimited-SVG --trust-remote-code \
-  --no-enable-prefix-caching --mm-processor-cache-gb 0 \
-  --limit-mm-per-prompt '{"image":1}' --max-model-len 32768 --max-num-seqs 1 \
-  --gpu-memory-utilization 0.8 \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
-  --host 127.0.0.1 --port 10000
-```
-
-Save the following code as `infer_vllm.py`.
-
-```python
-import base64
-import io
-import re
-import sys
-from pathlib import Path
-from xml.etree import ElementTree
-
-from openai import OpenAI
-from PIL import Image, ImageOps
-
-
-def flatten_alpha(image):
-    """Composite transparent pixels onto white so they do not turn black."""
-    if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
-        return image.convert("RGB")
-    rgba = image.convert("RGBA")
-    white = Image.new("RGB", rgba.size, (255, 255, 255))
-    white.paste(rgba, mask=rgba.getchannel("A"))
-    return white
-
-
-buffer = io.BytesIO()
-with Image.open(sys.argv[1]) as image:
-    ImageOps.pad(
-        flatten_alpha(ImageOps.exif_transpose(image)), (2048, 2048),
-        method=Image.Resampling.BICUBIC, color=(127, 127, 127),
-    ).save(buffer, format="PNG")
-url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
-client = OpenAI(base_url="http://127.0.0.1:10000/v1", api_key="EMPTY", timeout=6000)
-raw_path = Path("output-vllm.txt")
-with client.chat.completions.create(
-    model="Unlimited-SVG",
-    messages=[{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": url}},
-        {"type": "text", "text": "<image> SVG:"},
-    ]}],
-    temperature=0, top_p=1, max_tokens=30000, stream=True,
-    extra_body={"top_k": 0, "repetition_penalty": 1},
-) as stream, raw_path.open("w", encoding="utf-8") as output:
-    for chunk in stream:
-        if chunk.choices:
-            output.write(chunk.choices[0].delta.content or "")
-
-match = re.search(r"<svg\b.*?</svg>", raw_path.read_text(encoding="utf-8"), re.DOTALL)
-if match is None:
-    raise RuntimeError("Incomplete SVG. See output-vllm.txt.")
-svg = match.group()
-ElementTree.fromstring(svg)
-Path("output-vllm.svg").write_text(svg, encoding="utf-8")
-```
-
-Run inference in a second terminal once the server is ready.
-
-```bash
-.venv-svg-vllm/bin/python infer_vllm.py /path/to/image.png
-```
-
-## Citation
-
-```bibtex
-@misc{unlimitedsvg2026,
-  title  = {Unlimited SVG Works: Trace On -- Projection of Visual Worlds into SVG-Anything},
-  author = {Baidu ERNIE, Multimodal Team},
-  year   = {2026},
-  url    = {https://unlimited-svg.github.io/}
-}
-```
+- Upstream model weights and code (`weights/hf/`): **MIT**, Copyright (c) 2026 Baidu — see `weights/hf/LICENSE`; the upstream README frontmatter also declares `license: mit`.
+- This port's code: license to be confirmed.

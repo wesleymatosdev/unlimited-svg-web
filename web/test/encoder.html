@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Encoder + preprocessing verification harness.
+     Loads the ONNX encoder via onnxruntime-web WebGPU, runs two comparisons:
+       RUN A: fixture pixels.bin -> vision_embeds  vs  vision_embeds_cpu.bin
+       RUN B: logo.png -> preparePixels(resample:'pil') -> pixels vs pixels.bin,
+              then encoder output vs the same expected tensor
+     Query params: ?model=<url> (default ../models/encoder/unlsvg-encoder-fp32.onnx)
+                   ?fixtures=<dir> (default ./fixtures/encoder)
+     Full result lands on window.__result and in <pre id="out">. Status DONE at end. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>UnlimitedSVG encoder harness</title>
+    <style>
+      body { font-family: monospace; background: #111; color: #ddd; padding: 1em; }
+      pre { white-space: pre-wrap; }
+      .err { color: #f88; }
+    </style>
+  </head>
+  <body>
+    <h1>UnlimitedSVG encoder harness</h1>
+    <pre id="status">starting…</pre>
+    <pre id="out">(no result yet)</pre>
+    <script type="module" src="./encoder.mjs"></script>
+  </body>
+</html>

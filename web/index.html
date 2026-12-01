@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unlimited-SVG · in-browser image → SVG</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --panel:#12151d; --border:#232838; --fg:#e6e8ef; --muted:#8b93a7; --accent:#7aa2f7; --ok:#9ece6a; --warn:#e0af68; --err:#f7768e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display:flex; align-items:baseline; gap:16px; padding:14px 20px; border-bottom:1px solid var(--border); }
+  header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.2px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  header .right { margin-left:auto; display:flex; gap:10px; align-items:center; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:14px; padding:14px 20px; }
+  .pane { background:var(--panel); border:1px solid var(--border); border-radius:10px; min-height:380px; display:flex; flex-direction:column; }
+  .pane .hd { display:flex; justify-content:space-between; align-items:center; padding:8px 12px; border-bottom:1px solid var(--border); color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.6px; }
+  .pane .body { flex:1; position:relative; display:flex; align-items:center; justify-content:center; overflow:hidden; min-height:340px; }
+  .pane .body svg, .pane .body img, .pane .body canvas { max-width:100%; max-height:100%; }
+  #drop { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; border:2px dashed var(--border); border-radius:10px; margin:10px; cursor:pointer; color:var(--muted); transition: border-color .15s, background .15s; }
+  #drop.over, #drop:hover { border-color:var(--accent); background:rgba(122,162,247,.06); color:var(--fg); }
+  #drop b { color:var(--fg); font-weight:600; }
+  footer { padding:0 20px 20px; display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
+  #stats { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-variant-numeric: tabular-nums; }
+  #stats .big { font-size:22px; font-weight:600; }
+  #stats .row { display:flex; gap:18px; flex-wrap:wrap; color:var(--muted); font-size:12px; margin-top:4px; }
+  #log { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 12px; height:170px; overflow:auto; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; }
+  #log .muted { color:var(--muted); } #log .ok { color:var(--ok); } #log .warn { color:var(--warn); } #log .err { color:var(--err); } #log .stage { color:var(--accent); }
+  button { background:#1b2030; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 12px; font: inherit; cursor:pointer; }
+  button:hover:not(:disabled) { border-color:var(--accent); } button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); color:#0b0d12; border-color:var(--accent); font-weight:600; }
+  #bar { height:3px; background:var(--border); } #bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .3s; }
+  details.raw { grid-column: 1 / -1; } pre#rawtext { max-height:260px; overflow:auto; font: 12px/1.4 ui-monospace, Menlo, monospace; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px; white-space:pre-wrap; }
+  @media (max-width: 900px) { main, footer { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Unlimited-SVG <span class="sub">· baidu/Unlimited-SVG running entirely in this tab (ONNX Runtime Web · WebGPU)</span></h1>
+  <div class="right">
+    <span class="sub" id="gpu">checking WebGPU…</span>
+    <button id="stop" disabled>Stop</button>
+    <button id="download" disabled>Download SVG</button>
+  </div>
+</header>
+<div id="bar"><i></i></div>
+<main>
+  <section class="pane">
+    <div class="hd"><span>Input · letterboxed to 1024² (gray #7f7f7f)</span><span id="ininfo"></span></div>
+    <div class="body"><div id="drop"><b>Drop an image</b><span>or click to choose — PNG / JPEG / WebP, alpha is flattened onto white</span><input id="file" type="file" accept="image/*" hidden></div></div>
+  </section>
+  <section class="pane">
+    <div class="hd"><span>Output · SVG streaming live</span><span id="outinfo"></span></div>
+    <div class="body" id="svgpane"><div class="sub" style="color:var(--muted)">SVG appears here while tokens generate</div></div>
+  </section>
+</main>
+<footer>
+  <div id="stats">
+    <div class="big" id="tps">—</div>
+    <div class="row"><span id="tok">0 tokens</span><span id="stage">idle</span><span id="timing"></span></div>
+    <div class="row" id="gpurow"></div>
+  </div>
+  <div id="log"></div>
+  <details class="raw"><summary>Raw model output</summary><pre id="rawtext"></pre></details>
+</footer>
+<script type="module" src="./app.mjs"></script>
+</body>
+</html>

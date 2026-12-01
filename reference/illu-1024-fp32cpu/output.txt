@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="evening-sky" x1="0" y1="0" x2="0" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff903b"/>
+      <stop offset="1" stop-color="#e0df4e"/>
+    </linearGradient>
+    <path id="bird-arch" d="M0 5C4 0 15 0 20 5L19 6C14 2 5 2 1 6Z"/>
+  </defs>
+  <g id="background">
+    <path fill="url(#evening-sky)" d="M0 0H1024V1024H0Z"/>
+  </g>
+  <g id="sun">
+    <circle cx="800" cy="221" r="102" fill="#ffeb7d"/>
+  </g>
+  <g id="flying-birds" fill="#171b1b">
+    <use href="#bird-arch" x="120" y="149"/>
+    <use href="#bird-arch" x="301" y="149"/>
+    <use href="#bird-arch" x="480" y="151"/>
+    <use href="#bird-arch" x="659" y="149"/>
+    <use href="#bird-arch" x="181" y="188"/>
+    <use href="#bird-arch" x="301" y="188"/>
+    <use href="#bird-arch" x="361" y="188"/>
+    <use href="#bird-arch" x="539" y="189"/>
+    <use href="#bird-arch" x="719" y="188"/>
+    <use href="#bird-arch" x="241" y="227"/>
+    <use href="#bird-arch" x="420" y="227"/>
+    <use href="#bird-arch" x="599" y="228"/>
+    <use href="#bird-arch" x="779" y="231"/>
+  </g>
+  <g id="distant-mountain">
+    <path fill="#4b3e6d" d="M0 639 217 278 354 540 300 640Z"/>
+  </g>
+  <g id="main-mountain">
+    <path fill="#332e5b" d="M300 621 519 220 803 660H300Z"/>
+  </g>
+  <g id="ground">
+    <path fill="#26713f" d="M0 660H1024V1024H0Z"/>
+  </g>
+  <g id="tree-trunk">
+    <path fill="#603b1c" d="M559 568H589V681H559Z"/>
+  </g>
+  <g id="tree-crown">
+    <path fill="#1e8035" d="M681 482C681 537 632 583 573 583 514 583 468 538 468 483 468 428 514 382 573 382 632 382 681 427 681 482Z"/>
+  </g>
+  <g id="house">
+    <path fill="#c6533e" d="M120 563H300V700H120Z"/>
+  </g>
+  <g id="house-roof">
+    <path fill="#7d2925" d="M96 560 207 481 318 560Z"/>
+  </g>
+  <g id="doorway">
+    <path fill="#60351e" d="M189 620H231V700H189Z"/>
+    <path fill="#e8e8e8" d="M138 585H174V616H138Z"/>
+  </g>
+</svg>

@@ -1,0 +1,11 @@
+{
+ "device": "mps",
+ "dtype": "fp32",
+ "size": 1024,
+ "prompt_tokens": 276,
+ "generated_tokens": 4,
+ "finished_with_eos": true,
+ "generate_seconds": 4.974507093429565,
+ "tok_per_s": 0.8040997680520519,
+ "svg_found": false
+}

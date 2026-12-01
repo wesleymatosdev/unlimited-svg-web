@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "pixels": {
+    "file": "pixels.bin",
+    "dtype": "float32",
+    "shape": [
+      1,
+      3,
+      1024,
+      1024
+    ]
+  },
+  "vision_embeds_cpu": {
+    "file": "vision_embeds_cpu.bin",
+    "dtype": "float32",
+    "shape": [
+      1,
+      273,
+      1280
+    ]
+  },
+  "image": "logo.png"
+}

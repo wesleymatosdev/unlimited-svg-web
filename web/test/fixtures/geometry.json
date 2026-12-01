@@ -1,0 +1,83 @@
+[
+ {
+  "w": 37,
+  "h": 23,
+  "size": 64,
+  "drawWidth": 64,
+  "drawHeight": 40,
+  "offsetX": 0,
+  "offsetY": 12
+ },
+ {
+  "w": 300,
+  "h": 120,
+  "size": 256,
+  "drawWidth": 256,
+  "drawHeight": 102,
+  "offsetX": 0,
+  "offsetY": 77
+ },
+ {
+  "w": 2000,
+  "h": 900,
+  "size": 512,
+  "drawWidth": 512,
+  "drawHeight": 230,
+  "offsetX": 0,
+  "offsetY": 141
+ },
+ {
+  "w": 1024,
+  "h": 1024,
+  "size": 1024,
+  "drawWidth": 1024,
+  "drawHeight": 1024,
+  "offsetX": 0,
+  "offsetY": 0
+ },
+ {
+  "w": 23,
+  "h": 37,
+  "size": 64,
+  "drawWidth": 40,
+  "drawHeight": 64,
+  "offsetX": 12,
+  "offsetY": 0
+ },
+ {
+  "w": 17,
+  "h": 100,
+  "size": 32,
+  "drawWidth": 5,
+  "drawHeight": 32,
+  "offsetX": 14,
+  "offsetY": 0
+ },
+ {
+  "w": 9,
+  "h": 4,
+  "size": 8,
+  "drawWidth": 8,
+  "drawHeight": 4,
+  "offsetX": 0,
+  "offsetY": 2
+ },
+ {
+  "w": 5,
+  "h": 3,
+  "size": 5,
+  "drawWidth": 5,
+  "drawHeight": 3,
+  "offsetX": 0,
+  "offsetY": 1
+ },
+ {
+  "w": 12345,
+  "h": 1000,
+  "size": 256,
+  "drawWidth": 256,
+  "drawHeight": 21,
+  "offsetX": 0,
+  "offsetY": 118
+ }
+]

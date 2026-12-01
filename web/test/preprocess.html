@@ -1,0 +1,93 @@
+<!doctype html>
+<!-- Browser harness for web/preprocess.mjs: loads the reference letterboxed
+     image, runs the full preparePixels() pipeline, and exposes the encoder
+     input tensor for comparison with the Python reference (pixels.npy).
+     Serve from the repo root (e.g. python3 web/serve.py) and open
+     /test/preprocess.html -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>UnlimitedSVG preprocess harness</title>
+    <style>
+      body { font-family: monospace; background: #111; color: #ddd; padding: 1em; }
+      pre { white-space: pre-wrap; }
+      canvas { image-rendering: pixelated; border: 1px solid #555; width: 384px; height: 384px; }
+    </style>
+  </head>
+  <body>
+    <h1>UnlimitedSVG preprocess harness</h1>
+    <pre id="status">loading reference/1024/prepared.png ...</pre>
+    <canvas id="preview" width="1024" height="1024"></canvas>
+    <script type="module">
+      import { loadImage, preparePixels } from '../preprocess.mjs';
+
+      const status = document.getElementById('status');
+      try {
+        // Same path as the app: fetch -> Blob -> File -> loadImage -> preparePixels
+        const response = await fetch('./fixtures/encoder/logo.png');
+        if (!response.ok) throw new Error(`fetch failed: HTTP ${response.status}`);
+        const blob = await response.blob();
+        const file = new File([blob], 'prepared.png', { type: blob.type || 'image/png' });
+
+        const bitmap = await loadImage(file);
+        const t0 = performance.now();
+        const { data, width, height, canvas } = preparePixels(bitmap, 1024);
+        const elapsed = (performance.now() - t0).toFixed(1);
+
+        document.getElementById('preview')
+          .getContext('2d')
+          .drawImage(canvas, 0, 0);
+
+        status.textContent =
+          `image        : reference/1024/prepared.png (${bitmap.width}x${bitmap.height})\n` +
+          `tensor       : Float32Array ${data.length.toLocaleString()} floats ` +
+          `(3 x ${width} x ${height}, CHW, bf16-rounded)\n` +
+          `preparePixels: ${elapsed} ms (canvas resample)`;
+
+        // For the Python comparison (scripts/compare_pixels.py): the exact
+        // Float32Array the encoder receives, plus a chunked base64 helper.
+        window.__pixels = () => data;
+        window.__pixelsB64 = (start = 0, count = 262144) => {
+          const slice = new Uint8Array(
+            data.buffer, data.byteOffset + start * 4, Math.min(count, data.length - start) * 4
+          );
+          // One base64 stream for the whole chunk: btoa() per sub-chunk would
+          // embed '=' padding mid-stream and corrupt the concatenation.
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < slice.length; i += chunk) {
+            bin += String.fromCharCode(...slice.subarray(i, i + chunk));
+          }
+          return btoa(bin);
+        };
+        console.log('[harness] window.__pixels() ready, length =', data.length);
+
+        // Same API for the Pillow-exact bicubic path (resample: 'pil').
+        window.__pilReady = false;
+        const tPil = performance.now();
+        const pil = preparePixels(bitmap, 1024, { resample: 'pil' });
+        const pilMs = (performance.now() - tPil).toFixed(0);
+        window.__pixelsPil = () => pil.data;
+        window.__pixelsPilB64 = (start = 0, count = 262144) => {
+          const slice = new Uint8Array(
+            pil.data.buffer, pil.data.byteOffset + start * 4, Math.min(count, pil.data.length - start) * 4
+          );
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < slice.length; i += chunk) {
+            bin += String.fromCharCode(...slice.subarray(i, i + chunk));
+          }
+          return btoa(bin);
+        };
+        window.__pilReady = true;
+        status.textContent += `\npil resample : ready in ${pilMs} ms (window.__pixelsPil / __pixelsPilB64 / __pilReady)`;
+        console.log('[harness] window.__pixelsPil() ready, length =', pil.data.length);
+      } catch (err) {
+        status.textContent = `ERROR: ${err.message}`;
+        window.__pixels = () => null;
+        window.__pilReady = false;
+        console.error(err);
+      }
+    </script>
+  </body>
+</html>

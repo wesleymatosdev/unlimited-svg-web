@@ -502,7 +502,9 @@ class UnlimitedSVGModel(DeepseekV2Model):
                     images_in_this_batch = torch.cat(images_in_this_batch, dim=0)
                     # exit()
 
-                    inputs_embeds[idx].masked_scatter_(images_seq_mask[idx].unsqueeze(-1).cuda(), images_in_this_batch)
+                    # upstream hard-codes .cuda() here. Use boolean indexing instead of masked_scatter_: on MPS the
+                    # in-place masked_scatter_ with an MPS-resident mask silently writes garbage (verified torch 2.8.0).
+                    inputs_embeds[idx][images_seq_mask[idx].to(inputs_embeds[idx].device)] = images_in_this_batch.to(inputs_embeds[idx].dtype)
 
                 idx += 1
             

@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="evening-sky" x1="0" y1="0" x2="0" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff913b"></stop>
+      <stop offset="1" stop-color="#dce04e"></stop>
+    </linearGradient>
+    <path id="bird-arch" d="M0 5C4 0 14 0 19 5L18 6C13 2 5 2 1 6Z"></path>
+  </defs>
+  <g id="background">
+    <path fill="url(#evening-sky)" d="M0 0H1024V1024H0Z"></path>
+  </g>
+  <g id="sun">
+    <circle cx="800" cy="221" r="102" fill="#ffeb7d"></circle>
+  </g>
+  <g id="flying-birds" fill="#171b1b">
+    <use href="#bird-arch" x="120" y="149"></use>
+    <use href="#bird-arch" x="301" y="142"></use>
+    <use href="#bird-arch" x="483" y="149"></use>
+    <use href="#bird-arch" x="659" y="125"></use>
+    <use href="#bird-arch" x="182" y="183"></use>
+    <use href="#bird-arch" x="301" y="176"></use>
+    <use href="#bird-arch" x="361" y="193"></use>
+    <use href="#bird-arch" x="539" y="190"></use>
+    <use href="#bird-arch" x="659" y="176"></use>
+    <use href="#bird-arch" x="243" y="230"></use>
+    <use href="#bird-arch" x="420" y="230"></use>
+    <use href="#bird-arch" x="600" y="228"></use>
+    <use href="#bird-arch" x="720" y="122"></use>
+    <use href="#bird-arch" x="779" y="230"></use>
+  </g>
+  <g id="distant-mountain">
+    <path fill="#4b3e6c" d="M0 640 217 224 354 540 300 648H0Z"></path>
+  </g>
+  <g id="central-mountain">
+    <path fill="#332e5b" d="M300 624 520 224 803 660H300Z"></path>
+  </g>
+  <g id="ground">
+    <path fill="#26713f" d="M0 660H1024V1024H0Z"></path>
+  </g>
+  <g id="tree-trunk">
+    <path fill="#603b1b" d="M559 564H589V660H559Z"></path>
+  </g>
+  <g id="tree-crown">
+    <path fill="#1e8032" d="M681 482C681 539 633 587 574 587 515 587 468 539 468 482 468 424 515 376 574 376 633 376 681 424 681 482Z"></path>
+  </g>
+  <g id="house">
+    <path fill="#c6533e" d="M120 564H300V700H120Z"></path>
+  </g>
+  <g id="house-roof">
+    <path fill="#7d2925" d="M96 560 208 481 319 560Z"></path>
+  </g>
+  <g id="doorway">
+    <path fill="#5b321e" d="M189 620H231V700H189Z"></path>
+  </g>
+  <g id="house-window">
+    <path fill="#e6e5e5" d="M140 594H174V616H140Z"></path>
+  </g>
+</svg>

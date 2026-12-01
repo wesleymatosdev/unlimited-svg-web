@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>decoder harness — Unlimited-SVG</title>
+<style>
+  body { font: 13px/1.5 ui-monospace, Menlo, monospace; margin: 16px; background: #111; color: #ddd; }
+  #status { padding: 6px 10px; background: #1d1d1d; border-radius: 4px; }
+  #out { white-space: pre; background: #161616; padding: 12px; border-radius: 4px; overflow: auto; max-height: 90vh; }
+</style>
+</head>
+<body>
+<div id="status">starting</div>
+<pre id="out"></pre>
+<script type="module">
+import { run } from './decoder.mjs';
+run();
+</script>
+</body>
+</html>
