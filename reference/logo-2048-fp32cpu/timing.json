@@ -1,0 +1,11 @@
+{
+ "device": "cpu",
+ "dtype": "fp32",
+ "size": 2048,
+ "prompt_tokens": 1060,
+ "generated_tokens": 1824,
+ "finished_with_eos": true,
+ "generate_seconds": 124.82403993606567,
+ "tok_per_s": 14.612569829771932,
+ "svg_found": true
+}

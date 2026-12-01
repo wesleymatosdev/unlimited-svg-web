@@ -73,3 +73,20 @@ Condensed from notes/spike-results.md:44–64 — details there.
 1. Apply the spike's lever list in payoff order: dense all-experts prefill, ArgMax-replaces-TopK, pre-transposed weights, consolidated external-data files (spike-results.md:66–77).
 2. Second reference image (illustration) → browser e2e, ids + SVG diffed against the fp32 CPU run.
 3. If quality demands it: 2048 global view (1057 vision slots) and/or crop mode — requires revisiting the fixed-1024 export assumption that no pos-embed interpolation fires (encoder-and-prompt-spec.md §6.2, §3).
+
+## 2026-12-01 — Quality A/B on the shipped logo (official PyTorch path, CPU fp32, greedy, ngram=0)
+Same image (weights/hf/assets/logo.png, 2049x376), three official input settings, renders in reference/render/:
+| setting | prompt tok | gen tok | SVG | verdict (vision-judged, zoom-verified) |
+|---|---|---|---|---|
+| 1024 global (= our browser port) | 278 | 1357 | 3.2 KB / 22 paths | worst: paw = blob (no toes, "du" painted on), wobbly 百度, hollow hexagon, stray bar |
+| 2048 global (README demo) | 1060 | 1824 | 4.2 KB / 24 paths | best emblem: toes separated, solid divider, 3D hexagon, no strays; but 百 = solid slab |
+| crop 5x640 + global (infer() default) | 786 | 1687 | 3.9 KB / 22 paths | best 百度 strokes + hexagon; paw corrupted ("GO" white voids), divider = sliver |
+Conclusions: (1) 1024 global is clearly the worst -> the port's resolution is a real quality bug, not a model limit.
+(2) The model itself is a 3B approximator: every setting trades one element for another (~4 KB stylized sketch, not a trace).
+(3) 2048 global wins on emblems/shapes; crop mode wins on text but stitches with artifacts. For wide images crop mode
+    puts far more pixels on the content (each 640 tile fills the band; 5x1 layout for this logo).
+(4) Browser wall for 2048 global: SAM global-attn layers (2/5/8/11) attend over 16,384 patches ->
+    scores [12,16384,16384] fp16 = 6.4 GB per layer > 2 GiB (Windows) / 4 GiB (Mac) max buffer. Must chunk queries
+    at export time (e.g. 8 x 2048 -> 800 MB) and bake the pos-embed/rel-pos interpolations (Resize on constants) as
+    initializers. rel-pos is decomposed (q_h=128 side) so tables are tiny. Crop mode has no memory issue (640 tiles).
+(5) README eval_mode=True uses no_repeat_ngram_size=35 — the browser decode has no repetition guard; cheap to add.

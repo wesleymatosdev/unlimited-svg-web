@@ -1,0 +1,15 @@
+{
+ "device": "cpu",
+ "dtype": "fp32",
+ "mode": "crop",
+ "crop_ratio": [
+  5,
+  1
+ ],
+ "prompt_tokens": 786,
+ "generated_tokens": 1687,
+ "finished_with_eos": true,
+ "generate_seconds": 114.15062689781189,
+ "tok_per_s": 14.778718661880056,
+ "svg_found": true
+}
