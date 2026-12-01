@@ -90,3 +90,28 @@ Conclusions: (1) 1024 global is clearly the worst -> the port's resolution is a 
     at export time (e.g. 8 x 2048 -> 800 MB) and bake the pos-embed/rel-pos interpolations (Resize on constants) as
     initializers. rel-pos is decomposed (q_h=128 side) so tables are tiny. Crop mode has no memory issue (640 tiles).
 (5) README eval_mode=True uses no_repeat_ngram_size=35 — the browser decode has no repetition guard; cheap to add.
+
+## 2026-12-01 — Decoder: static one-token graph + ORT-Web graph capture (191 -> 86 ms/token)
+Export (scripts/export_decoder.py): L=1 static graph, fixed S-slot fp16 K/V cache as app-owned input
+buffers (S=32768, 2 GB), in-graph vision splice, in-graph RoPE from a `pos` input, MoE routing as an
+ArgMax/Where loop (TopK has no WebGPU kernel behind a GPU producer), int32 ids / fp32 pos (no int64
+Equal/Less/Cast on the JS EP). One session.run per token; the app copies the run's new K/V into slot `pos`.
+ORT-Web 1.22 facts learned the hard way:
+- Shader programs for reduce-style ops (ArgMax, Reduce*) are cached by op + input RANK + attributes while the
+  loop bounds are baked into the WGSL from the dims: the 72 routing ArgMax nodes ([1,64]) lent their 64-wide
+  shader to the final ArgMax over [1,129280] (best-of-first-64 token). Never let two such nodes share rank +
+  attributes with different dims; the export sets axis=1 on the final ArgMax.
+- `to(dtype)` on a module casts scalar buffers too: image_id_f (128815) -> inf in fp16, Equal never true, the
+  vision splice silently dead (model drew an SVG from the text prompt alone). Scalars + `slots` stay fp32.
+- Feeding/copying [1,H,S,D] data: head h slot s is at (h*S + s)*D; a contiguous copy of [1,H,1,D] lands in
+  head 0's next slots. `copySlot` does one strided copy per head.
+- `replay()` re-records every kernel in JS and `queue.submit`s every 16 dispatches. One submit per replay is
+  SLOWER (102 vs 86 ms/token): the cost is ~1873 tiny GPU dispatches per token (~45 us each), i.e. kernel count.
+Measured (Chrome 158, Apple GPU, captured): prefill 276 runs x 91 ms = 25 s; decode 86 ms/token (11.5 tok/s),
+eager 191 ms/token. Correctness: prefill argmax = reference, decode ids 33/33 on the fixture, app e2e agrees
+with the fp32 CPU run for the first 43 ids then a near-tie fp16 flip (both valid SVGs).
+Model cache: `web/modelfetch.mjs` is cache-first with no revalidation keyed by URL — bump CACHE_NAME whenever
+a model file changes under the same URL (a re-export was served stale and broke the app, not the harness).
+Next levers, payoff order: (a) chunked prefill (L=64 static graph + dense all-experts MoE) — prefill 25 s ->
+~2 s at 1024 and the enabler for the 2048 prompt (1057 tokens = 96 s today); (b) fewer dispatches per decode
+step (per-expert Gather/Concat -> batched expert MatMul) ~1873 -> ~1200 nodes; (c) repetition guard.
