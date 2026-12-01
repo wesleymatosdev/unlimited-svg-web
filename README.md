@@ -33,7 +33,15 @@ Status is shown live in the page: encoder session, prefill timing, tok/s, and We
 | Decoder perf (random-weight spike, shapes exact) | 16.4–18.7 tok/s (notes/spike-results.md); the real-weight export measures the same (below) |
 | Decoder export with real weights | **Works** — `web/models/decoder/unlsvg-decoder-fp16.onnx` + 144 external files, 5.87 GB, 4,315 nodes, 26 inputs / 26 outputs, 32 op types (WebGPU kernels throughout; TopK falls back to CPU). `--mode validate` gates the exporter's own model against the independent reference run (prefill logits max&#124;Δ&#124; 0.00, 16/16 greedy ids), then checks the fp32 graph math (max&#124;Δ&#124; 0.0000) and the fp16 wrapper (16/16 ids; logit noise 0.13 max against a 31.3 top-1/top-2 margin) |
 | Browser end-to-end (real weights, WebGPU) | **Works** — logo.png: preprocess 0.07 s · encoder 0.66 s · prefill 14.95 s · 1,514 tokens at 20.8 tok/s · **88.5 s total** → complete SVG (15 paths, 3.4 KB), Download enabled. illustration.png: 743 tokens at 21.9 tok/s · **48.6 s total** → complete SVG (11 paths), visually indistinguishable from the fp32 CPU trace (reference/browser/*-webgpu/). The decoder harness reproduces the fp32 CPU reference's first 16 ids exactly and holds ~50 ms/token flat over 600 steps |
-| PyTorch reference harness on MPS | **Fixed** — the degenerate output was a PyTorch MPS bug (in-place `masked_scatter_` with an MPS-resident mask writes garbage), patched in `unlsvg/modeling_unlimitedsvg.py` (notes/pytorch-mps-masked-scatter-bug.md). CPU fp32 remains the ground truth |
+| PyTorch reference harness on MPS | **Fixed** — the degenerate output was a PyTorch MPS bug (in-place `masked_scatter_` with an MPS-resident mask writes garbage), patched in `unlsvg/modeling_unlimitedsvg.py` (notes/pytorch-mps-masked-scatter-bug.md). The same PyTorch MPS bug class is reported on baidu/Unlimited-OCR#18 and datalab-to/surya#517. CPU fp32 remains the ground truth |
+
+## Prior art — what is new here
+
+Checked on 2026-12-01, the day upstream released. This is a search-based claim, not a proof.
+
+- **Not new**: the model (baidu/Unlimited-SVG, MIT), ONNX Runtime Web, WebGPU, VLMs in the browser (transformers.js runs Florence-2 and Qwen3-VL-2B), MoE LLMs in the browser (LFM2-MoE 8.3B via transformers.js, March 2026), a single ONNX decoder graph with an in-graph KV cache (transformers.js `decoder_model_merged`), and the PyTorch MPS `masked_scatter_` bug (baidu/Unlimited-OCR#18, datalab-to/surya#517).
+- **New, as far as we can find**: a *generative* image→SVG model — not a tracer (potrace/vtracer in WASM) and not a discriminative vectorization network (yig/Deep-Sketch-Vectorization-Web, ONNX Runtime Web) — running client-side with no upload. The ~20 Unlimited-SVG derivative repos that appeared on release day are all server-side or native runtimes (ComfyUI nodes, MLX/MPS ports, GGUF, HIP/C++, hosted workers). A third-party survey from October 2026 listed every image→SVG code model as "needs a CUDA GPU, none run in a browser" (inlaytrace.com/docs/research).
+- **Worth reusing**: the hard-gated exporter (the exporter's own model must reproduce an independent reference run before anything is exported — a wrapper checked only against itself passed at Δ 0.0000 with RoPE silently disabled) and per-step `Tensor.dispose()` for `gpu-buffer` outputs on ORT-Web 1.22 (without it the GPU process grew to 43 GB and generation stalled without an error).
 
 ## Requirements
 
@@ -94,8 +102,8 @@ python3 web/serve.py 8766
 ```
 scripts/            export_encoder.py, export_decoder.py, reference.py, decode_from.py,
                     compare_pixels.py, mps_bisect.py
-unlsvg/             vendored upstream model code (modeling_unlimitedsvg.py, modeling_deepseekv2.py,
-                    deepencoder.py, configuration, conversation)
+unlsvg/             vendored upstream model code, MIT (c) Baidu, notice kept in unlsvg/LICENSE
+                    (modeling_unlimitedsvg.py, modeling_deepseekv2.py, deepencoder.py, configuration, conversation)
 web/                app.mjs (pipeline + UI), preprocess.mjs, detokenize.mjs, serve.py, index.html,
                     vocab.json, package.json (onnxruntime-web ^1.22.0), models/ (gitignored),
                     test/ (harnesses + fixtures)
@@ -128,5 +136,5 @@ weights/hf/         HF checkpoint download (gitignored; contains the upstream LI
 
 ## License
 
-- Upstream model weights and code (`weights/hf/`): **MIT**, Copyright (c) 2026 Baidu — see `weights/hf/LICENSE`; the upstream README frontmatter also declares `license: mit`.
-- This port's code: license to be confirmed.
+- This port (everything here that is not upstream code): **MIT**, Copyright (c) 2026 Wesley Matos — see `LICENSE`.
+- Upstream model weights and code (`unlsvg/`, `weights/hf/`): **MIT**, Copyright (c) 2026 Baidu — the upstream notice is kept at `unlsvg/LICENSE` (also in the HF download at `weights/hf/LICENSE`; the HF README frontmatter declares `license: mit`). `unlsvg/modeling_unlimitedsvg.py` carries one local patch, marked in a comment.
