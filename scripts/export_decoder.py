@@ -1,28 +1,32 @@
 #!/usr/bin/env python
-"""Export the Unlimited-SVG decoder (DeepseekV2 MHA + MoE) to ONE ONNX graph with the real checkpoint.
+"""Export the Unlimited-SVG decoder (DeepseekV2 MHA + MoE) to ONE static ONNX graph for ORT-Web graph capture.
 
-One graph serves both prefill and incremental decode (one ORT-Web session, one ~12 GB GPU
-residency instead of two):
+Why static + captured: ORT-Web encodes every dispatch in JS each run (~1,700 createBindGroup per token, ~40 ms on a
+Mac) and any CPU-side node costs a GPU->CPU round trip. With `enableGraphCapture` ORT records the dispatch list once
+and replays it (~2 ms per token for 1,700 dispatchs, measured with web/models/toy). Capture only works when every
+shape is static, every kernel is on WebGPU, and every input/output is a fixed GPU buffer. So:
 
-  forward(input_ids[1,T] int64, vision_embeds[1,273,1280] fp16, past_{i}_k/v[1,10,P,128] fp16)
-    -> logits[1,1,V] (last position), argmax[1] int64, new_{i}_k/v[1,10,P+T,128]
+  forward(input_ids[1,1] int32, vision_embeds[1,1280] fp16, pos[1] fp32, past_{i}_k/v[1,10,S,128] fp16)
+    -> argmax[1] int64, logits[1,V] fp32, new_{i}_k/v[1,10,1,128] fp16
 
-  * Prefill: T = prompt length (276 for "<image> SVG:" at 1024), P = 0 (ORT-Web accepts zero-length past).
-  * Decode : T = 1, P grows; feed new_* back as GPU-buffer tensors, vision_embeds is ignored when
-             input_ids has no image token (the Where passes the token embedding through).
-  * Vision splice in-graph: where(input_ids == 128815, vision_embeds[cumsum(mask)-1], embed(input_ids))
-    -> Equal / CumSum / Gather / Where, all with WebGPU kernels in ORT-Web 1.22.
-  * MoE: sparse top-6 expert gather (the decode path). Prefill pays ~1.3 GB of gathered weights per
-    expert slot per layer (T x 6 experts), a few seconds once; decode reads ~0.5 GB/token as before.
-    TopK has no WebGPU kernel -> 12 CPU round-trips per run (the known decode cost).
+  * S = fixed cache slots (--cache-slots, default 32768 = the model's max context). The app owns the cache buffers
+    and copies new_{i}_k/v into slot `pos` after each run (2.5 KB per layer); slots >= pos are masked out.
+  * One run == one token, for prefill and decode alike (prefill = 276 cheap runs instead of a wide run: the MoE
+    gathers each token's experts, so a wide run would gather 276x the weights).
+  * Attention never transposes the cache: scores^T = past_k @ q^T  ([S,128]@[128,1]), only q/scores are reshaped.
+  * MoE: gather the top-6 experts' pre-transposed weights ONCE, then one batched MatMul over all 6 (the previous
+    per-expert chain was ~54 dispatches per layer, ~650 of the ~1,700 per token).
+  * ArgMax and TopK have WebGPU kernels in ORT-Web 1.22 for static shapes (web/models/toy/probe.html), so routing
+    and token selection stay on the GPU. The app reads back only `argmax` (8 bytes).
 
-Memory plan (48 GB Mac): upstream fp32 (12 GB) + state dict (6.7 GB transient) -> cast upstream to
-fp16 (6 GB) -> wrapper clones the experts (5 GB) -> drop upstream before tracing. Validate mode keeps
-an fp32 upstream copy and compares logits + greedy ids on the real prompt.
+Memory plan (48 GB Mac): upstream fp32 (12 GB) + state dict (6.7 GB transient) -> cast upstream to fp16 (6 GB) ->
+wrapper clones/transposes the experts -> drop upstream before tracing. Validate mode compares logits + greedy ids
+with the fp32 CPU reference on the real prompt.
 
 Usage:
   .venv/bin/python scripts/export_decoder.py --mode validate      # fp16 wrapper vs fp32 upstream
   .venv/bin/python scripts/export_decoder.py --mode export        # -> web/models/decoder/
+  .venv/bin/python scripts/export_decoder.py --mode export --cache-slots 16384
 """
 import argparse
 import gc
@@ -117,52 +121,62 @@ def rotate_half(x):
 
 
 class ExportMoE(nn.Module):
-    """Sparse top-k MoE: gather the k routed experts per token. Gate in fp32 like upstream
-    (emits Cast nodes in an fp16 trace, intended)."""
+    """Sparse top-k MoE for ONE token, built only from ops that stay on WebGPU inside a captured graph.
+    Routing = k x (ArgMax, ReduceMax, Gather, Equal, Where): TopK has no WebGPU kernel in ORT-Web 1.22 (it falls
+    back to CPU whenever its input comes from a GPU node), as do ScatterND with GPU-produced indices and Concat of
+    int64 tensors -- all verified with the GPU-fed probes in web/models/toy/. The index is turned into a float via a
+    Gather on arange(64) so Equal runs on fp32 (int64 Equal/Less/Cast are CPU-only). Ties resolve to the lowest index,
+    exactly like torch.topk. Each selected expert is a Gather of its pre-transposed weights + two batched MatMuls."""
 
     def __init__(self, moe):
         super().__init__()
         self.gate_w = nn.Parameter(moe.gate.weight.data.clone())  # [E, H]
         gate_w = torch.stack([e.gate_proj.weight for e in moe.experts])  # [E, I, H]
         up_w = torch.stack([e.up_proj.weight for e in moe.experts])
-        self.w13 = nn.Parameter(torch.cat([gate_w, up_w], dim=1))  # [E, 2I, H]
-        self.w2 = nn.Parameter(torch.stack([e.down_proj.weight for e in moe.experts]))  # [E, H, I]
+        # [E, H, 2I] and [E, I, H]: pre-transposed so the graph never transposes the gathered 47 MB
+        self.w13 = nn.Parameter(torch.cat([gate_w, up_w], dim=1).transpose(1, 2).contiguous())
+        self.w2 = nn.Parameter(torch.stack([e.down_proj.weight for e in moe.experts]).transpose(1, 2).contiguous())
         self.shared = moe.shared_experts
-        self.I = self.w2.shape[2]
+        self.I = self.w2.shape[1]
+        E = self.w13.shape[0]
+        # persistent (-> initializers) so nothing large ends up as an unlisted external Constant attribute
+        self.register_buffer("rng64", torch.arange(E, dtype=torch.float32), persistent=True)
+        self.register_buffer("rng64_2d", torch.arange(E, dtype=torch.float32)[None, :], persistent=True)
+        self.register_buffer("neg", torch.tensor(-1.0, dtype=torch.float32), persistent=True)  # below any softmax prob
 
-    def routed(self, xf):
-        scores = F.linear(xf.float(), self.gate_w.float())
-        probs = scores.softmax(dim=-1)
-        tw, ti = torch.topk(probs, TOP_K, dim=-1)  # [N, K]
-        out = None
-        for k in range(TOP_K):
-            idx = ti[:, k]
-            w13 = self.w13[idx]  # [N, 2I, H]
-            h13 = torch.bmm(xf.unsqueeze(1), w13.transpose(1, 2)).squeeze(1)
-            act = F.silu(h13[:, : self.I]) * h13[:, self.I :]
-            o = torch.bmm(act.unsqueeze(1), self.w2[idx].transpose(1, 2)).squeeze(1)
-            wk = tw[:, k : k + 1].to(o.dtype)
-            out = o * wk if out is None else out + o * wk
-        return out
+    def routed(self, xf):  # xf [1, H]
+        scores = F.linear(xf.float(), self.gate_w.float())  # [1, E] fp32
+        m = scores.softmax(dim=-1)
+        x1 = xf.unsqueeze(0)  # [1, 1, H]
+        outs = []
+        for _ in range(TOP_K):
+            i = m.argmax(dim=-1)  # [1] int64, lowest index on ties
+            w = m.max(dim=-1).values  # [1] fp32: the selected expert's weight
+            f = self.rng64[i]  # [1] fp32: Gather(arange) turns the int64 index into something Equal can compare on GPU
+            m = torch.where(self.rng64_2d == f, self.neg, m)  # mask the chosen expert out
+            h13 = torch.matmul(x1, self.w13[i])  # [1, 1, 2I]
+            act = F.silu(h13[:, :, : self.I]) * h13[:, :, self.I :]  # [1, 1, I]
+            o = torch.matmul(act, self.w2[i])  # [1, 1, H]
+            outs.append(o * w.to(o.dtype))  # [1, 1, H]
+        return torch.stack(outs, dim=0).sum(dim=0)[:, 0]  # [1, H]
 
-    def forward(self, x):
-        B, T, H = x.shape
-        return self.routed(x.view(B * T, H)).view(B, T, H) + self.shared(x)
+    def forward(self, x):  # x [1, 1, H] -> [1, 1, H]
+        return self.routed(x[:, 0]).unsqueeze(1) + self.shared(x)
 
 
 class Rotary(nn.Module):
-    """cos/sin computed in-graph from a 32-value inv_freq (Sin/Cos have WebGPU kernels), instead of tracing the
-    upstream's 163840-row cos/sin cache tables (500 MB fp16 across 12 layers)."""
+    """cos/sin computed in-graph from `pos` and a 64-value inv_freq (Mul/Sin/Cos have WebGPU kernels), instead of
+    tracing the upstream's 163840-row cos/sin cache tables (500 MB fp16 across 12 layers)."""
 
     def __init__(self, dim, base):
         super().__init__()
         self.register_buffer("inv_freq", 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim)), persistent=False)
 
-    def forward(self, position_ids):  # [1, T] int64 -> ([1, T, dim], [1, T, dim])
+    def forward(self, pos):  # pos [1] fp32 -> ([1, 1, dim], [1, 1, dim])
         # broadcast Mul, not torch.outer (traces as Einsum, which has no WebGPU kernel)
-        freqs = position_ids.squeeze(0).float()[:, None] * self.inv_freq[None, :]  # [T, dim/2]
+        freqs = pos[:, None] * self.inv_freq[None, :]  # [1, dim/2] (pos is already fp32: Cast(int64->fp32) is CPU-only)
         emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos()[None], emb.sin()[None]
+        return emb.cos()[:, None, :], emb.sin()[:, None, :]
 
 
 class ExportLayer(nn.Module):
@@ -180,79 +194,92 @@ class ExportLayer(nn.Module):
         self.post_attention_layernorm = layer.post_attention_layernorm
         self.scale = 1.0 / math.sqrt(HEAD_DIM)
 
-    def attention(self, x, mask, position_ids, past_k, past_v):
-        b, t, _ = x.shape
-        q = self.q_proj(x).view(b, t, N_HEADS, HEAD_DIM).transpose(1, 2)
-        k = self.k_proj(x).view(b, t, N_HEADS, HEAD_DIM).transpose(1, 2)
-        v = self.v_proj(x).view(b, t, N_HEADS, HEAD_DIM).transpose(1, 2)
-        cos, sin = self.rotary(position_ids)  # [1, t, D]
+    def attention(self, x, pos, mask, past_k, past_v):
+        # x [1,1,H]; mask [1,1,S,1] (0 for slots < pos, NEG otherwise); past_k/v [1,10,S,128] = tokens 0..pos-1
+        q = self.q_proj(x).view(1, 1, N_HEADS, HEAD_DIM).transpose(1, 2)  # [1,10,1,128]
+        k = self.k_proj(x).view(1, 1, N_HEADS, HEAD_DIM).transpose(1, 2)
+        v = self.v_proj(x).view(1, 1, N_HEADS, HEAD_DIM).transpose(1, 2)
+        cos, sin = self.rotary(pos)  # [1,1,D]
         cos = cos.unsqueeze(1).to(q.dtype)
         sin = sin.unsqueeze(1).to(q.dtype)
         q = q * cos + rotate_half(q) * sin
         k = k * cos + rotate_half(k) * sin
-        k = torch.cat([past_k, k], dim=2)
-        v = torch.cat([past_v, v], dim=2)
-        attn = torch.matmul(q, k.transpose(-1, -2)) * self.scale + mask
-        attn = attn.softmax(dim=-1, dtype=torch.float32).to(v.dtype)
-        out = torch.matmul(attn, v).transpose(1, 2).reshape(b, t, N_HEADS * HEAD_DIM)
+        qt = q.transpose(-1, -2)  # [1,10,128,1]
+        # scores^T over the cache WITHOUT transposing it (a Transpose node would copy 42 MB per layer per token):
+        # [S,128] @ [128,1] -> [S,1] per head; the current key is appended as an extra score.
+        sp = torch.matmul(past_k, qt) * self.scale + mask  # [1,10,S,1]
+        sn = torch.matmul(k, qt) * self.scale  # [1,10,1,1]
+        attn = torch.cat([sp, sn], dim=2).softmax(dim=2, dtype=torch.float32).to(v.dtype)  # [1,10,S+1,1]
+        s = past_k.shape[2]
+        ap = attn[:, :, :s].reshape(1, N_HEADS, 1, s)  # [1,10,1,S]
+        an = attn[:, :, s:].reshape(1, N_HEADS, 1, 1)
+        out = torch.matmul(ap, past_v) + an * v  # [1,10,1,128]
+        out = out.transpose(1, 2).reshape(1, 1, N_HEADS * HEAD_DIM)
         return self.o_proj(out), k, v
 
-    def forward(self, x, mask, position_ids, past_k, past_v):
+    def forward(self, x, pos, mask, past_k, past_v):
         r = x
-        x, k, v = self.attention(self.input_layernorm(x), mask, position_ids, past_k, past_v)
+        x, k, v = self.attention(self.input_layernorm(x), pos, mask, past_k, past_v)
         x = r + x
         r = x
         x = self.moe(self.post_attention_layernorm(x))
         return r + x, k, v
 
 
-def build_mask(past_len, t, dtype):
-    kq = torch.arange(past_len, past_len + t, dtype=torch.float32)
-    kk = torch.arange(past_len + t, dtype=torch.float32)
-    allow = (kk.unsqueeze(0) <= kq.unsqueeze(1)).to(torch.float32)  # [t, t+P]
-    return torch.where(allow > 0, torch.zeros((), dtype=dtype), torch.full((), NEG, dtype=dtype))[None, None]
-
-
 class DecoderExport(nn.Module):
-    """Unified prefill+decode graph with explicit KV IO and the in-graph vision splice."""
+    """One-token static graph with explicit KV IO and the in-graph vision splice (see module docstring)."""
 
-    def __init__(self, model):
+    def __init__(self, model, slots):
         super().__init__()
         self.embed = model.model.embed_tokens
         self.norm = model.model.norm
         self.lm_head = model.lm_head
         self.layers = nn.ModuleList([ExportLayer(l) for l in model.model.layers])
+        # persistent -> an initializer (external data, listed in external-data.json); as a non-persistent buffer it
+        # traces to a Constant node whose 256 KB attribute goes to an unlisted external file ORT cannot load.
+        self.register_buffer("slots", torch.arange(slots, dtype=torch.float32), persistent=True)
+        self.register_buffer("image_id_f", torch.tensor(float(IMAGE_TOKEN_ID)), persistent=True)
+        self.register_buffer("one", torch.tensor(1.0), persistent=True)
+        self.register_buffer("zero", torch.tensor(0.0), persistent=True)
 
-    def splice(self, input_ids, vision_embeds):
-        x = self.embed(input_ids)  # [1,T,H]
-        img = input_ids == IMAGE_TOKEN_ID  # [1,T]
-        idx = torch.cumsum(img.to(torch.int32), dim=1) - 1
-        idx = torch.where(img, idx, torch.zeros_like(idx))
-        ve = vision_embeds.squeeze(0)[idx]  # [1,T,H]
-        return torch.where(img.unsqueeze(-1), ve, x)
+    def build_mask(self, pos, dtype):  # pos [1] fp32 -> [1,1,S,1]: slot s is visible iff s < pos (exact: integers < 2^24)
+        allow = self.slots[None, :] < pos[:, None]  # [1,S]
+        return torch.where(allow, torch.zeros((), dtype=dtype), torch.full((), NEG, dtype=dtype))[:, None, :, None]  # [1,1,S,1]
 
-    def forward(self, input_ids, vision_embeds, *past):
-        _, t = input_ids.shape
-        pos0 = past[0].shape[2]
-        position_ids = torch.arange(pos0, pos0 + t, dtype=torch.int64).unsqueeze(0)
-        x = self.splice(input_ids, vision_embeds)
-        mask = build_mask(pos0, t, x.dtype)
+    def forward(self, input_ids, vision_embeds, pos, *past):
+        x = self.embed(input_ids)  # [1,1,H] (int32 ids: Gather takes int32 indices)
+        # Image token -> vision embedding, as an fp32 blend: the exporter turns `ids == int` into Equal(int64) (CPU
+        # in ORT-Web), and Unsqueeze on a bool tensor has no WebGPU kernel either, so no bool tensor may be reshaped.
+        ids_f = input_ids.to(torch.float32)
+        img = torch.where(ids_f == self.image_id_f, self.one, self.zero).unsqueeze(-1).to(x.dtype)  # [1,1,1]
+        x = x * (1 - img) + vision_embeds.unsqueeze(1) * img
+        mask = self.build_mask(pos, x.dtype)
         new_past = []
         for i, layer in enumerate(self.layers):
-            x, k, v = layer(x, mask, position_ids, past[2 * i], past[2 * i + 1])
+            x, k, v = layer(x, pos, mask, past[2 * i], past[2 * i + 1])
             new_past.extend([k, v])
-        logits = self.lm_head(self.norm(x)[:, -1:, :])  # [1,1,V]
-        return (logits, logits.argmax(dim=-1), *new_past)
+        logits = self.lm_head(self.norm(x)[:, 0]).float()  # [1,V] fp32
+        return (logits.argmax(dim=-1), logits, *new_past)
 
     def to_export_dtype(self, dtype):
         self.to(dtype)
         for layer in self.layers:
             layer.rotary.inv_freq.data = layer.rotary.inv_freq.data.float()
+        # These scalars must stay fp32: image_id_f (128815) overflows to inf in fp16, which silently disabled the
+        # vision splice (Equal never true) -- the model then drew an SVG from the text prompt alone. Re-create them
+        # from the constants (re-casting inf back to fp32 would not recover the value).
+        self.image_id_f = torch.tensor(float(IMAGE_TOKEN_ID))
+        self.one = torch.tensor(1.0)
+        self.zero = torch.tensor(0.0)
+        # slots: fp16 rounds integers above 2048 (spacing 2 at 2048..4096, 16 at 16384..32768), which corrupts the
+        # causal mask `slots < pos` for odd slots at positions >= 2049. Keep the exact fp32 ramp.
+        self.slots = torch.arange(self.slots.numel(), dtype=torch.float32)
+        assert self.image_id_f.item() == float(IMAGE_TOKEN_ID), "image token id must be exact"
         return self
 
 
-def empty_past(dtype, length=0):
-    return [torch.zeros(1, N_HEADS, length, HEAD_DIM, dtype=dtype) for _ in range(2 * N_LAYERS)]
+def empty_past(dtype, slots):
+    return [torch.zeros(1, N_HEADS, slots, HEAD_DIM, dtype=dtype) for _ in range(2 * N_LAYERS)]
 
 
 def legacy_cache(ref):
@@ -281,27 +308,49 @@ def upstream_reference(upstream, ids, seq_mask, ve32, steps=16):
     return ref_logits, greedy, r.logits[:, -1, :].float()
 
 
-def validate(wrapper, ref, ids, seq_mask, ve32, label, steps=16):
-    ref_logits, ref_greedy, ref_step_logits = ref
+def run_prompt(wrapper, ids, ve, slots):
+    """Step the prompt through the one-token graph exactly like the app does: one run per token, the new K/V copied
+    into slot `pos` of the caller's cache, slots >= pos masked. Returns (argmax, logits fp32 [V], past)."""
     dt = next(wrapper.parameters()).dtype
+    past = empty_past(dt, slots)
+    zeros = torch.zeros(1, ve.shape[1], dtype=dt)
+    img_seen, out = 0, None
+    for pos in range(ids.shape[1]):
+        tok = int(ids[0, pos])
+        row = zeros
+        if tok == IMAGE_TOKEN_ID:
+            row = ve[img_seen : img_seen + 1].to(dt)
+            img_seen += 1
+        out = wrapper(torch.tensor([[tok]], dtype=torch.int32), row, torch.tensor([pos], dtype=torch.float32), *past)
+        for i in range(len(out) - 2):  # new K/V of every layer present (validation models may have fewer layers)
+            past[i][:, :, pos] = out[2 + i][:, :, 0]
+    assert out is not None
+    return int(out[0][0]), out[1].float(), past
+
+
+def validate(wrapper, ref, ids, ve32, label, steps=16):
+    ref_logits, ref_greedy, ref_step_logits = ref
+    slots = wrapper.slots.shape[0]
     with torch.no_grad():
-        mine = wrapper(ids, ve32.to(dt).unsqueeze(0), *empty_past(dt))
-        my_logits = mine[0][:, -1, :].float()
-        past = list(mine[2:])
+        nid, my_logits, past = run_prompt(wrapper, ids, ve32, slots)
+        dt = past[0].dtype
+        zeros = torch.zeros(1, ve32.shape[1], dtype=dt)
         greedy = []
-        nid = int(mine[1][0, 0])
+        pos = ids.shape[1]
         for _ in range(steps):
             greedy.append(nid)
-            out = wrapper(torch.tensor([[nid]]), ve32.to(dt).unsqueeze(0), *past)
-            past = list(out[2:])
-            nid = int(out[1][0, 0])
-        step_logits = out[0][:, -1, :].float()
+            out = wrapper(torch.tensor([[nid]], dtype=torch.int32), zeros, torch.tensor([pos], dtype=torch.float32), *past)
+            for i in range(len(out) - 2):
+                past[i][:, :, pos] = out[2 + i][:, :, 0]
+            pos += 1
+            nid = int(out[0][0])
+        step_logits = out[1].float()
     d = (my_logits - ref_logits).abs()
     top2 = ref_logits.topk(2).values
     margin = (top2[:, 0] - top2[:, 1]).item()
     agree = sum(a == b for a, b in zip(greedy, ref_greedy))
     ds = (step_logits - ref_step_logits).abs()
-    log(f"[{label}] prefill: max|Δlogit| = {d.max().item():.4f} | mean|Δ| = {d.mean().item():.5f} | fp32 top1-top2 margin = {margin:.3f}")
+    log(f"[{label}] prefill ({slots}-slot cache, one run per token): max|Δlogit| = {d.max().item():.4f} | mean|Δ| = {d.mean().item():.5f} | fp32 top1-top2 margin = {margin:.3f}")
     log(f"[{label}] last step: max|Δlogit| = {ds.max().item():.4f} | mean|Δ| = {ds.mean().item():.5f}")
     log(f"[{label}] greedy {steps} steps: agree on {agree}/{steps}")
     log(f"  upstream fp32: {ref_greedy}")
@@ -313,33 +362,48 @@ def validate(wrapper, ref, ids, seq_mask, ve32, label, steps=16):
 
 
 # ----------------------------------------------------------------------------- export
-def export(wrapper):
+def export(wrapper, slots):
     os.makedirs(OUT_DIR, exist_ok=True)
     name = "unlsvg-decoder-fp16"
     path = os.path.join(OUT_DIR, f"{name}.onnx")
     for f in os.listdir(OUT_DIR):
         os.remove(os.path.join(OUT_DIR, f))
-    inputs = [torch.ones([1, 7], dtype=torch.int64), torch.zeros([1, VISION_TOKENS, 1280], dtype=torch.float16)]
-    names = ["input_ids", "vision_embeds"]
-    dyn = {"input_ids": {1: "seq"}, "vision_embeds": {}, "logits": {2: "vocab"}, "argmax": {}}
-    out_names = ["logits", "argmax"] + [f"new_{i//2}_{'k' if i % 2 == 0 else 'v'}" for i in range(2 * N_LAYERS)]
+    # No dynamic_axes anywhere: capture requires every shape to be static. The cache is a fixed S-slot input the app
+    # writes slices into; `pos` (a 1-element fp32 input) drives the mask and RoPE. ids are int32 and pos fp32 because
+    # ORT-Web has no WebGPU kernels for int64 Equal/Less or Cast(int64->fp32) (they would fall back to CPU).
+    fp16 = torch.float16
+    inputs = [torch.ones([1, 1], dtype=torch.int32), torch.zeros([1, 1280], dtype=fp16), torch.zeros([1], dtype=torch.float32)]
+    names = ["input_ids", "vision_embeds", "pos"]
+    out_names = ["argmax", "logits"] + [f"new_{i//2}_{'k' if i % 2 == 0 else 'v'}" for i in range(2 * N_LAYERS)]
     for i in range(2 * N_LAYERS):
-        nm = f"past_{i//2}_{'k' if i % 2 == 0 else 'v'}"
-        inputs.append(torch.zeros(1, N_HEADS, 4, HEAD_DIM, dtype=torch.float16))
-        names.append(nm)
-        dyn[nm] = {2: "past"}
-    for nm in out_names[2:]:
-        dyn[nm] = {2: "total"}
+        inputs.append(torch.empty(1, N_HEADS, slots, HEAD_DIM, dtype=fp16))
+        names.append(f"past_{i//2}_{'k' if i % 2 == 0 else 'v'}")
     t = time.time()
     with torch.no_grad():
         torch.onnx.export(wrapper, tuple(inputs), path, input_names=names, output_names=out_names,
-                          dynamic_axes=dyn, opset_version=17, do_constant_folding=True)
+                          opset_version=17, do_constant_folding=True)
     log(f"[export] traced in {time.time()-t:.0f}s")
     import onnx
     proto = onnx.load(path, load_external_data=False)
+    # ORT-Web 1.22 keys reduce-style shader programs (ArgMax included) by op + input RANK + attributes, while the loop
+    # bounds are baked into the WGSL from the input dims. The routing ArgMax nodes ([1,64], axis=-1) would otherwise
+    # lend their 64-wide shader to the final ArgMax over [1,129280], which then returned the best of the first 64
+    # tokens. axis=1 means the same for a 2-D input but gives the final node its own cache key.
+    for n in proto.graph.node:
+        if n.op_type == "ArgMax" and n.output[0] == "argmax":
+            for a in n.attribute:
+                if a.name == "axis":
+                    a.i = 1
+            onnx.save(proto, path)
+            log("[export] final ArgMax axis set to 1 (distinct ORT-Web shader key from the routing ArgMax nodes)")
     g = proto.graph
-    locs = sorted({e.value for i in g.initializer for e in i.external_data if e.key == "location"})
+    locs = sorted({e.value for i in g.initializer for e in i.external_data if e.key == "location"}
+                  | {e.value for n in g.node for a in n.attribute if a.type == onnx.AttributeProto.TENSOR
+                     for e in a.t.external_data if e.key == "location"})  # Constant-node attributes too
     json.dump(locs, open(os.path.join(OUT_DIR, "external-data.json"), "w"))
+    on_disk = {f for f in os.listdir(OUT_DIR) if f != f"{name}.onnx" and f != "external-data.json"}
+    if on_disk != set(locs):
+        raise SystemExit(f"external-data.json lists {len(locs)} files but {len(on_disk)} are on disk: {sorted(on_disk ^ set(locs))[:6]}")
     total = (os.path.getsize(path) + sum(os.path.getsize(os.path.join(OUT_DIR, l)) for l in locs)) / 1e9
     ops = sorted({n.op_type for n in g.node})
     log(f"exported {path}: {len(g.node)} nodes, {len(g.input)} in / {len(g.output)} out, "
@@ -352,8 +416,10 @@ def main():
     ap.add_argument("--mode", default="export", choices=["validate", "export", "both"])
     ap.add_argument("--weights", default=WEIGHTS)
     ap.add_argument("--ref", default=DEFAULT_REF_DIR, help="reference dir with prompt.json / vision_embeds.npy / gen_ids.json")
+    ap.add_argument("--cache-slots", type=int, default=32768, help="fixed KV cache slots (model max context = 32768; each slot costs 2.5 KB per layer, 2 GB total at 32768)")
     args = ap.parse_args()
     REF_DIR = args.ref
+    VALIDATE_SLOTS = 512  # the graph math is slot-count independent; 512 keeps the CPU validation light
 
     cfg = build_config()
     if args.mode == "validate":
@@ -406,8 +472,8 @@ def main():
         cfg2.num_hidden_layers = 2
         up2 = build_model(cfg2, args.weights, torch.float32)
         ref2 = upstream_reference(up2, ids, seq_mask, ve32, steps=4)
-        w2 = DecoderExport(up2)
-        ok32 = validate(w2, ref2, ids, seq_mask, ve32, "fp32-2layer", steps=4)
+        w2 = DecoderExport(up2, VALIDATE_SLOTS)
+        ok32 = validate(w2, ref2, ids, ve32, "fp32-2layer", steps=4)
         del up2, w2, ref2
         gc.collect()
         mem("2-layer check freed")
@@ -415,12 +481,12 @@ def main():
         # Phase C: full fp16 wrapper vs the stored fp32 reference (numerics check).
         log("Phase C: building full upstream fp16...")
         upstream = build_model(cfg, args.weights, torch.float16)
-        wrapper = DecoderExport(upstream)
+        wrapper = DecoderExport(upstream, VALIDATE_SLOTS)
         wrapper.to_export_dtype(torch.float16)
         upstream = None
         gc.collect()
         mem("fp16 wrapper built, upstream experts dropped")
-        ok16 = validate(wrapper, ref, ids, seq_mask, ve32, "fp16")
+        ok16 = validate(wrapper, ref, ids, ve32, "fp16")
         del wrapper
         gc.collect()
         log("VALIDATE " + ("PASS" if (ok32 and ok16) else "FAIL") + f" (graph={ok32}, fp16={ok16})")
@@ -429,12 +495,12 @@ def main():
     log("building upstream fp16 from checkpoint...")
     upstream = build_model(cfg, args.weights, torch.float16)
     mem("upstream fp16 built")
-    wrapper = DecoderExport(upstream)
+    wrapper = DecoderExport(upstream, args.cache_slots)
     wrapper.to_export_dtype(torch.float16)
     upstream = None  # only the cloned experts were extra; attention/embed/lm_head are referenced by the wrapper
     gc.collect()
     mem("wrapper fp16 built, upstream dropped")
-    export(wrapper)
+    export(wrapper, args.cache_slots)
     log("done")
 
 

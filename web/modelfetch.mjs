@@ -1,5 +1,7 @@
 // Pure helpers for model downloads: no DOM, no ORT — unit-tested in web/test/modelfetch.test.mjs.
-export const CACHE_NAME = 'unlsvg-models-v1';
+// Bump whenever a model file changes under the same URL: lookups are cache-first with no revalidation, so a stale
+// copy would otherwise be served forever (v1 -> v2: decoder re-exported with the int32/fp32 input contract).
+export const CACHE_NAME = 'unlsvg-models-v2';
 
 export function fmtBytes(b) {
   if (b >= 2 ** 30) return `${(b / 2 ** 30).toFixed(2)} GiB`;

@@ -6,8 +6,8 @@ import { CACHE_NAME, formatProgress, shouldRetry, retryDelayMs, mapLimit } from 
 import { loadImage, preparePixels } from './preprocess.mjs';
 import { loadVocab, createDetokenizer } from './detokenize.mjs';
 
-// Single-threaded wasm: no cross-origin isolation on the dev server, and the CPU work is tiny
-// (12 TopK fallbacks per token). Keep the session on the main thread (proxy=false) for simplicity.
+// Single-threaded wasm: no cross-origin isolation on the dev server, and the CPU work is tiny (every kernel runs
+// on WebGPU; only the 8-byte argmax comes back per token). Keep the session on the main thread (proxy=false).
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
 ort.env.logLevel = 'warning';
@@ -59,8 +59,25 @@ const REPLAY = PARAMS.get('replay'), REPLAY_TOKPS = Number(PARAMS.get('tokps')) 
 // model's context minus the prompt. Default: that whole room. Upstream's demo defaults to 8192; dense images exceed
 // it, and the run used to end as a silent truncation.
 const MAX_TOKENS_PARAM = Number(PARAMS.get('max_tokens'));
+// &profile: ORT's per-kernel GPU timestamps (needs 'timestamp-query'), summarized per kernel type after a run.
+const PROFILE = PARAMS.has('profile'), PROF = { on: false, recs: [] };
+// Graph capture is the default: ORT records the dispatch list on the first run and replays it (the JS encode was
+// ~40 ms of every ~85 ms token). The decoder graph is static (one token per run, fixed cache slots, GPU-only I/O)
+// precisely so this works; &nocapture runs the same graph eagerly (A/B measurement), and a session that cannot be
+// captured falls back to eager automatically.
+const CAPTURE = !PARAMS.has('nocapture');
+async function summarizeProfile(tokens, secs) {
+  await new Promise((r) => setTimeout(r, 800)); // the last flushes resolve through mapAsync
+  const by = new Map();
+  for (const r of PROF.recs) { const k = `${r.kernelType}|${r.kernelName}`; const g = by.get(k) || { n: 0, us: 0 }; g.n++; g.us += (r.endTime - r.startTime) / 1000; by.set(k, g); }
+  const rows = [...by].map(([k, g]) => ({ k, n: g.n, perTok: g.n / tokens, usPerTok: g.us / tokens })).sort((a, b) => b.usPerTok - a.usPerTok);
+  const tot = rows.reduce((s, r) => ({ n: s.n + r.n, us: s.us + r.usPerTok }), { n: 0, us: 0 });
+  log(`profile: ${tot.n} dispatches over ${tokens} tokens = ${(tot.n / tokens).toFixed(0)} per token · GPU busy ${(tot.us / 1000).toFixed(1)} ms/token (sum of kernels) · wall ${(secs * 1000 / tokens).toFixed(1)} ms/token`);
+  for (const r of rows.slice(0, 16)) log(`  ${r.k.padEnd(34)} ${r.perTok.toFixed(1).padStart(6)}/tok · ${(r.usPerTok / r.perTok).toFixed(1).padStart(7)} µs each · ${(r.usPerTok / 1000).toFixed(2)} ms/tok`);
+  window.__profile = rows;
+}
 function tokenBudget(promptLen) {
-  const room = MODEL_CONTEXT - promptLen;
+  const room = Math.min(MODEL_CONTEXT, DST?.slots ?? MODEL_CONTEXT) - promptLen; // the cache has DST.slots slots
   return MAX_TOKENS_PARAM > 0 ? Math.min(Math.floor(MAX_TOKENS_PARAM), room) : room;
 }
 
@@ -100,7 +117,7 @@ function caption(msg) {
 // ETA, retried on 429 and transient 5xx — and a complete read is stored in Cache Storage so later loads come
 // from disk. Only GETs to the model host leave the tab.
 const ENC_BYTES = 1603944488;                  // unlsvg-encoder-fp32.onnx (one file)
-const DEC_BYTES = 5871881973;                  // unlsvg-decoder-fp16.onnx + its 144 external files (see README)
+const DEC_BYTES = 5871866859;                  // unlsvg-decoder-fp16.onnx + its 145 external files (see README)
 const gib = (b) => `${(b / 2 ** 30).toFixed(2)} GiB`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DL = { bytes: 0, total: 0, t0: 0, lastUi: 0, fromCache: false, persisted: false, cacheState: 'off' }; // one phase at a time
@@ -172,7 +189,7 @@ async function fetchModel(url, onBytes) {
 async function fetchModelJson(url) { return JSON.parse(new TextDecoder().decode(await fetchModel(url))); }
 
 // ----------------------------------------------------------------------------- WebGPU counters (proof of GPU residency)
-const G = { dispatch: 0, submit: 0, mapAsync: 0, mapMs: 0, buffers: 0 };
+const G = { dispatch: 0, submit: 0, mapAsync: 0, mapMs: 0, buffers: 0, device: null };
 function instrumentGPU() {
   if (!navigator.gpu) return;
   const P = Object.getPrototypeOf(navigator.gpu);
@@ -184,16 +201,20 @@ function instrumentGPU() {
     const origDevice = adapter.requestDevice;
     adapter.requestDevice = async function (...b) {
       const device = await origDevice.apply(this, b);
+      G.device = device; // ORT's device: the app's fixed input/cache buffers must live on it too
       const QP = Object.getPrototypeOf(device.queue);
       const origSubmit = QP.submit;
       QP.submit = function (...c) { G.submit++; return origSubmit.apply(this, c); };
-      const CP = Object.getPrototypeOf(device.createCommandEncoder());
+      const CP = Object.getPrototypeOf(device.createCommandEncoder().beginComputePass()); // the compute-pass encoder, not the command encoder
       for (const m of ['dispatchWorkgroups', 'dispatchWorkgroupsIndirect']) {
         const o = CP[m];
         CP[m] = function (...c) { G.dispatch++; return o.apply(this, c); };
       }
       const origCreateBuffer = device.createBuffer.bind(device);
       device.createBuffer = function (desc, ...rest) { G.buffers++; return origCreateBuffer(desc, ...rest); };
+      const BP = Object.getPrototypeOf(device.createBuffer({ size: 4, usage: GPUBufferUsage.COPY_DST }));
+      const origMapAsync = BP.mapAsync;
+      BP.mapAsync = async function (...c) { G.mapAsync++; const t = performance.now(); try { return await origMapAsync.apply(this, c); } finally { G.mapMs += performance.now() - t; } };
       const origCreateShaderModule = device.createShaderModule.bind(device);
       device.createShaderModule = function (desc, ...rest) {
         const mod = origCreateShaderModule(desc, ...rest);
@@ -258,29 +279,88 @@ async function createDecoderSession(onProgress, onBuild) {
   dlStart(DEC_BYTES);
   const model = await fetchModel(DEC_MODEL, (n) => dlTick(n, onProgress));
   const externalData = await loadExternalData(DEC_DIR, onProgress);
-  // KV + logits stay on the GPU and are fed straight back in; only `argmax` (default) lands on the CPU.
+  // Every output stays on the GPU: the new K/V are copied into the app's cache buffers, `argmax` (8 bytes) is the
+  // only read-back. In a captured session ORT owns these output buffers and reuses them on every replay (never dispose).
   const preferredOutputLocation = {};
-  preferredOutputLocation.logits = 'gpu-buffer';
-  for (const n of kvNames) preferredOutputLocation[newName(n)] = 'gpu-buffer';
+  for (const n of ['argmax', 'logits', ...kvNames.map(newName)]) preferredOutputLocation[n] = 'gpu-buffer';
   onBuild?.();
+  if (PROFILE) ort.env.webgpu.profiling = { ondata: (e) => { if (PROF.on) PROF.recs.push(e); } };
+  const opts = (capture) => ({
+    executionProviders: ['webgpu'], graphOptimizationLevel: 'all', externalData, preferredOutputLocation,
+    logSeverityLevel: 2, logVerbosityLevel: 0, ...(capture ? { enableGraphCapture: true } : {}),
+  });
   try {
-    return await ort.InferenceSession.create(model, {
-      executionProviders: ['webgpu'], graphOptimizationLevel: 'all', externalData, preferredOutputLocation,
-      logSeverityLevel: 2, logVerbosityLevel: 0,
-    });
+    const s = await ort.InferenceSession.create(model, opts(CAPTURE));
+    s.captured = CAPTURE;
+    if (CAPTURE) log('decoder session: graph capture on (dispatch list recorded on the first run, replayed after)', 'ok');
+    return s;
+  } catch (e) {
+    if (!CAPTURE) throw e;
+    log(`graph capture refused (${String(e).slice(0, 240)}) — running the same graph eagerly`, 'warn');
+    const s = await ort.InferenceSession.create(model, opts(false));
+    s.captured = false;
+    return s;
   } finally { for (const e of externalData) URL.revokeObjectURL(e.data); }
 }
 const kvNames = [];
 for (let i = 0; i < 2 * LAYERS; i++) kvNames.push(`${i % 2 === 0 ? 'k' : 'v'}${i >> 1}`); // k0, v0, k1, v1 ...
 const pastName = (n) => `past_${n.slice(1)}_${n[0]}`, newName = (n) => `new_${n.slice(1)}_${n[0]}`; // n = "k10" -> past_10_k (n[1] would drop the second digit)
 
-function emptyPast() {
-  const o = {};
-  for (const n of kvNames) o[pastName(n)] = new ort.Tensor('float16', new Uint16Array(0), [1, HEADS, 0, HEAD_DIM]);
-  return o;
+// ----------------------------------------------------------------------------- decoder state (fixed GPU buffers)
+// One decoder run == one token (static graph: input_ids[1,1], vision_embeds[1,1280], pos[1], past_{i}_k/v[1,10,S,128]).
+// Every feed is a GPU buffer owned here and reused for every run — the contract graph capture needs. The KV cache
+// is just 24 buffers of S slots; each run's new K/V (2.5 KB per layer) is copied into slot `pos` after the run.
+let DST = null;
+function gpuTensor(type, gpuBuffer, dims) { return new ort.Tensor({ location: 'gpu-buffer', type, gpuBuffer, dims }); }
+// ORT exposes inputMetadata as a name-keyed object, a Map, or a per-position array depending on the build.
+function inputShape(session, name) {
+  const md = session.inputMetadata, i = session.inputNames.indexOf(name);
+  const v = md instanceof Map ? md.get(name) : md?.[name] ?? (Array.isArray(md) ? md[i] : null);
+  return v?.shape ?? v?.dims;
+}
+function decoderState() {
+  if (DST) return DST;
+  const device = G.device, slots = inputShape(decoder, 'past_0_k')[2]; // fixed by the export
+  const rowBytes = HEADS * HEAD_DIM * 2; // one fp16 K or V slot
+  const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+  const cache = kvNames.map(() => device.createBuffer({ size: slots * rowBytes, usage }));
+  // 16-byte input buffers (storage binding granularity); ids are int32 and pos fp32 (see export_decoder.py).
+  const idsBuf = device.createBuffer({ size: 16, usage }), posBuf = device.createBuffer({ size: 16, usage });
+  const veBuf = device.createBuffer({ size: 1280 * 2, usage });
+  const staging = device.createBuffer({ size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const feeds = {
+    input_ids: gpuTensor('int32', idsBuf, [1, 1]), vision_embeds: gpuTensor('float16', veBuf, [1, 1280]), pos: gpuTensor('float32', posBuf, [1]),
+  };
+  kvNames.forEach((n, i) => { feeds[pastName(n)] = gpuTensor('float16', cache[i], [1, HEADS, slots, HEAD_DIM]); });
+  DST = { slots, rowBytes, cache, idsBuf, posBuf, veBuf, staging, feeds };
+  return DST;
 }
 function promptIds() { return [BOS, ...new Array(IMAGE_SLOTS).fill(IMAGE_TOKEN), ...TEXT_IDS]; }
-function idsTensor(ids) { return new ort.Tensor('int64', BigInt64Array.from(ids.map(BigInt)), [1, ids.length]); }
+// Each run's new K/V is [1, HEADS, 1, HEAD_DIM] (all heads contiguous) but a cache slot is [HEADS, slots, HEAD_DIM], so
+// head h of slot `pos` lives at (h * slots + pos) * HEAD_DIM elements: one strided copy per head, per layer.
+function copySlot(enc, out, D, pos) {
+  const row = HEAD_DIM * 2;
+  kvNames.forEach((n, i) => {
+    for (let h = 0; h < HEADS; h++) enc.copyBufferToBuffer(out[newName(n)].gpuBuffer, h * row, D.cache[i], (h * D.slots + pos) * row, row);
+  });
+}
+// One run. Before it: the token, its position and (image slots only) the encoder row go into the fixed input
+// buffers via writeBuffer (ordered ahead of the run's submit on the same queue). After it: the new K/V of every
+// layer is copied into cache slot `pos`, and the 8-byte argmax is read back through one persistent staging buffer.
+async function decodeStep(tok, pos, veRow, D) {
+  const device = G.device, q = device.queue, enc = device.createCommandEncoder();
+  q.writeBuffer(D.idsBuf, 0, new Int32Array([tok]));
+  q.writeBuffer(D.posBuf, 0, new Float32Array([pos]));
+  if (veRow) q.writeBuffer(D.veBuf, 0, veRow);
+  const out = await decoder.run(D.feeds);
+  copySlot(enc, out, D, pos);
+  enc.copyBufferToBuffer(out.argmax.gpuBuffer, 0, D.staging, 0, 8);
+  q.submit([enc.finish()]);
+  await D.staging.mapAsync(GPUMapMode.READ);
+  const id = new BigInt64Array(D.staging.getMappedRange())[0];
+  D.staging.unmap();
+  return { id, out };
+}
 
 // ----------------------------------------------------------------------------- pipeline
 let encoder = null, decoder = null, detok = null, running = false, stopRequested = false;
@@ -362,9 +442,9 @@ async function run(file) {
     setBusy(true);
     phaseTick = setInterval(() => {
       const s = ((performance.now() - phaseStart) / 1000).toFixed(1);
-      ui.tok.textContent = phase === 'prefill' ? `prefill · ${s} s · first token at ≈15 s` : `encoder · ${s} s`;
+      ui.tok.textContent = phase === 'prefill' ? `prefill · ${s} s · one run per prompt token` : `encoder · ${s} s`;
     }, 100);
-    let ve = null, out = null, id = EOS, replayText = '';
+    let ve = null, out = null, id = EOS, replayText = '', D = null, pos = 0;
     if (REPLAY) {
       // &prefill=<seconds> fakes the opaque prefill wait so its readout can be checked without the model
       if (REPLAY_PREFILL) { phase = 'prefill'; await new Promise((r) => setTimeout(r, REPLAY_PREFILL * 1000)); }
@@ -373,14 +453,22 @@ async function run(file) {
     } else {
       const pixels = new ort.Tensor('float32', data, [1, 3, 1024, 1024]);
       const encOut = await encoder.run({ pixels });
-      ve = encOut.vision_embeds; // fp16 [1,273,1280]
-      lap('prefill'); phase = 'prefill'; setStage('prefill (276 tokens)');
+      ve = encOut.vision_embeds; // fp16 [1,273,1280] on the CPU: each row is written into the decoder's fixed input buffer
+      lap('prefill'); phase = 'prefill';
+      const prompt = promptIds();
+      setStage(`prefill (${prompt.length} tokens, one run each)`);
       log(`encoder → vision_embeds ${ve.dims.join('×')} ${ve.type} in ${((marks.prefill - marks.enc) / 1000).toFixed(2)} s`);
-      const feeds = { input_ids: idsTensor(promptIds()), vision_embeds: ve, ...emptyPast() };
-      out = await decoder.run(feeds);
-      id = out.argmax.data[0];
+      D = decoderState();
+      { const e = G.device.createCommandEncoder(); for (const b of D.cache) e.clearBuffer(b); G.device.queue.submit([e.finish()]); } // fresh cache per image
+      pos = 0;
+      let imgSeen = 0;
+      for (const tok of prompt) {
+        const row = tok === IMAGE_TOKEN ? ve.data.subarray(imgSeen++ * 1280, imgSeen * 1280) : null;
+        out = await decodeStep(tok, pos++, row, D);
+      }
+      id = out.id;
       lap('dec');
-      log(`prefill in ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s · first token ${id}`, 'ok');
+      log(`prefill: ${prompt.length} runs in ${((marks.dec - marks.prefill) / 1000).toFixed(2)} s (${((marks.dec - marks.prefill) / prompt.length).toFixed(0)} ms/token) · first token ${id}`, 'ok');
     }
     clearInterval(phaseTick); phaseTick = null; setBusy(false);
 
@@ -437,22 +525,24 @@ async function run(file) {
     } else {
       const promptLen = promptIds().length, maxNew = tokenBudget(promptLen); // ?max_tokens=, else the context minus the prompt
       if (MAX_TOKENS_PARAM > 0) log(`token budget: ${maxNew} new tokens (?max_tokens=${MAX_TOKENS_PARAM}${maxNew < MAX_TOKENS_PARAM ? ', clamped to the model context' : ''})`);
+      PROF.on = PROFILE;
       while (id !== EOS && n < maxNew && !stopRequested) {
         text += stream.push(Number(id));
         n++;
         renderLive();
-        const f = { input_ids: idsTensor([Number(id)]), vision_embeds: ve };
-        for (const k of kvNames) f[pastName(k)] = out[newName(k)];
         const prev = out;
-        out = await decoder.run(f);
-        id = out.argmax.data[0];
-        // ORT never auto-releases GPU-resident outputs: without this the GPU process grows ~50 MB/step and the
-        // generation stalls after ~800 tokens (measured: 35 GB footprint). The previous step's tensors are no
-        // longer referenced once this run has consumed them as inputs.
-        for (const t of Object.values(prev)) t.dispose?.();
+        out = await decodeStep(Number(id), pos++, null, D);
+        id = out.id;
+        (window.__toks ||= []).push([Number(id), Math.round(performance.now())]);
+        // An eager session allocates fresh GPU outputs per run: without this the GPU process grows ~50 MB/step and
+        // the generation stalls after ~800 tokens (measured: 35 GB footprint). A captured session reuses ORT-owned
+        // buffers on every replay — those must never be disposed.
+        if (!decoder.captured) for (const t of Object.values(prev.out)) t.dispose?.();
       }
     }
     clearInterval(tick); tick = null;
+    PROF.on = false;
+    if (PROFILE && n > 0) await summarizeProfile(n, (performance.now() - marks.dec) / 1000);
     lap('end');
     const secs = (marks.end - marks.dec) / 1000;
     if (secs > 0) { ui.tps.textContent = `${(n / secs).toFixed(1)} tok/s`; ui.tok.textContent = `${n} tokens · ${secs.toFixed(1)} s`; } // the ticker's last beat may never fire on short runs
