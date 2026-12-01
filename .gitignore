@@ -1,0 +1,8 @@
+.venv/
+weights/
+web/node_modules/
+web/models/
+*.onnx
+*.log
+__pycache__/
+.DS_Store
